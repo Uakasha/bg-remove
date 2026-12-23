@@ -100,13 +100,39 @@ function makeProgressTracker(modelLabel: string) {
   };
 }
 
+function configureOnnxWasmCdn() {
+  env.allowLocalModels = false;
+  env.useBrowserCache = true;
+
+  const onnxEnv = env.backends?.onnx;
+  if (!onnxEnv?.wasm) return;
+
+  // @huggingface/transformers@4.3.2 loads its WASM runtime from onnxruntime-web
+  // (its own npm dist/ no longer ships .wasm binaries, which would 404 on CDN).
+  const ortVersion = onnxEnv.versions?.web || '1.31.0-dev.20260914-8d85527a0';
+  const cdnPrefix = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVersion}/dist/`;
+
+  // Older Safari (<26) without WebGPU needs the non-asyncify WASM binary
+  const ua = typeof self.navigator !== 'undefined' ? self.navigator.userAgent : '';
+  const isSafariBelow26 =
+    /Safari\//.test(ua) &&
+    !/Chrome\/|Chromium\/|Edg\//.test(ua) &&
+    Number((ua.match(/Version\/(\d+)/) || [])[1] || 99) < 26;
+  const suffix = isSafariBelow26 && !('gpu' in self.navigator) ? '' : '.asyncify';
+
+  onnxEnv.wasm.wasmPaths = {
+    mjs: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.mjs`,
+    wasm: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.wasm`,
+  };
+  onnxEnv.wasm.proxy = false;
+}
+
 async function loadSpecificModel(
   modelId: string,
   backend: 'webgpu' | 'wasm',
   label: string
 ): Promise<LoadedEngine> {
-  env.allowLocalModels = false;
-  env.useBrowserCache = true;
+  configureOnnxWasmCdn();
 
   const progress_callback = makeProgressTracker(label);
 

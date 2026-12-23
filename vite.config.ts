@@ -2,14 +2,75 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, type Plugin} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const ORT_WEB_VERSION = (() => {
+  try {
+    const pkgPath = path.resolve(__dirname, 'node_modules/onnxruntime-web/package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {version?: string};
+    return pkg.version || '1.31.0-dev.20260914-8d85527a0';
+  } catch {
+    return '1.31.0-dev.20260914-8d85527a0';
+  }
+})();
+
+const ORT_CDN_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_WEB_VERSION}/dist/`;
+
+/**
+ * Prevents Vite from copying the 26 MiB ONNX Runtime .wasm binaries into dist/
+ * (Cloudflare Workers enforces a 25 MiB per-asset limit). Any static
+ * `new URL("ort-wasm-*.wasm", import.meta.url)` reference is rewritten to the
+ * exact matching jsDelivr CDN URL so runtime loading stays 100% CDN-backed.
+ */
+function externalizeOrtWasmToCdn(): Plugin {
+  const rewriteWasmAssetUrls = (code: string): string => {
+    return code.replace(
+      /new URL\(\s*["']([^"']*ort-wasm[^"']*\.wasm)["']\s*,\s*(?:""\s*\+\s*)?import\.meta\.url\s*\)/g,
+      (_match, relName: string) => {
+        const cleanFile = path.posix.basename(relName.replace(/-[A-Za-z0-9_-]{8}(?=\.wasm$)/, ''));
+        return `new URL("${ORT_CDN_BASE}${cleanFile}")`;
+      }
+    );
+  };
+
+  return {
+    name: 'externalize-ort-wasm-to-cdn',
+    apply: 'build',
+    enforce: 'pre',
+    transform(code, id) {
+      if (
+        (id.includes('onnxruntime-web') || id.includes('@huggingface/transformers')) &&
+        code.includes('.wasm')
+      ) {
+        const rewritten = rewriteWasmAssetUrls(code);
+        if (rewritten !== code) {
+          return {code: rewritten, map: null};
+        }
+      }
+      return null;
+    },
+    generateBundle(_options, bundle) {
+      for (const [fileName, output] of Object.entries(bundle)) {
+        if (fileName.endsWith('.wasm')) {
+          delete bundle[fileName];
+          continue;
+        }
+        if (output.type === 'chunk' && output.code.includes('ort-wasm')) {
+          output.code = rewriteWasmAssetUrls(output.code);
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig(() => {
+  const ortWasmPlugin = externalizeOrtWasmToCdn();
   return {
     plugins: [
       react(),
       tailwindcss(),
+      ortWasmPlugin,
       VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.webmanifest',
@@ -107,6 +168,7 @@ export default defineConfig(() => {
     ],
     worker: {
       format: 'es' as const,
+      plugins: () => [externalizeOrtWasmToCdn()],
     },
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
