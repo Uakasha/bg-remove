@@ -13,16 +13,20 @@ import type { BgRemoveWorkerResponse } from '../types/studio';
 
 const BIREFNET_MODEL = 'onnx-community/BiRefNet_lite-ONNX';
 const ORMBG_MODEL = 'onnx-community/ormbg-ONNX';
+const ORT_WEB_CDN_VERSION = '1.31.0-dev.20260914-8d85527a0';
 
-interface RunRequest {
-  type: 'remove-bg';
-  rgbaBuffer: ArrayBuffer;
-  width: number;
-  height: number;
-}
+type WorkerRequest =
+  | { type: 'preload' }
+  | {
+      type: 'remove-bg';
+      rgbaBuffer: ArrayBuffer;
+      width: number;
+      height: number;
+    };
 
 interface LoadedEngine {
   modelId: string;
+  modelName: string;
   backend: 'webgpu' | 'wasm';
   model: Awaited<ReturnType<typeof AutoModel.from_pretrained>>;
   processor: Awaited<ReturnType<typeof AutoProcessor.from_pretrained>>;
@@ -31,17 +35,26 @@ interface LoadedEngine {
 let cachedEngine: LoadedEngine | null = null;
 let loadPromise: Promise<LoadedEngine> | null = null;
 
+const baseFetch = globalThis.fetch.bind(globalThis);
+let fetchPatched = false;
+
 function post(msg: BgRemoveWorkerResponse, transfer: Transferable[] = []) {
   self.postMessage(msg, transfer);
 }
 
-async function detectWebGPU(): Promise<boolean> {
+/**
+ * Time-boxed WebGPU detection (~1.5s max) so slow/hanging GPU adapters never delay WASM startup.
+ */
+async function detectWebGPU(timeoutMs = 1500): Promise<boolean> {
   try {
     const nav = self.navigator as Navigator & {
-      gpu?: { requestAdapter: () => Promise<unknown | null> };
+      gpu?: { requestAdapter: (opts?: Record<string, unknown>) => Promise<unknown | null> };
     };
     if (!nav || !nav.gpu) return false;
-    const adapter = await nav.gpu.requestAdapter();
+    const adapter = await Promise.race([
+      nav.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
     return Boolean(adapter);
   } catch {
     return false;
@@ -70,8 +83,7 @@ function makeProgressTracker(modelLabel: string) {
         sumTotal > 0
           ? Math.min(100, Math.max(0, (sumLoaded / sumTotal) * 100))
           : Math.min(100, Math.max(0, Number(info.progress ?? 5)));
-      // Reserve 0-76% for model download, 78-92% for AI inference, 93-100% for edge matting
-      const pct = Math.min(76, Math.max(5, Math.round(5 + rawPct * 0.71)));
+      const pct = Math.min(92, Math.max(5, Math.round(5 + rawPct * 0.87)));
 
       post({
         type: 'progress',
@@ -91,8 +103,8 @@ function makeProgressTracker(modelLabel: string) {
     } else if (status === 'ready') {
       post({
         type: 'progress',
-        progress: 76,
-        statusText: `${modelLabel} ready hai!`,
+        progress: 94,
+        statusText: `${modelLabel} warm up ho raha hai...`,
         modelName: modelLabel,
         stage: 'loading',
       });
@@ -100,17 +112,12 @@ function makeProgressTracker(modelLabel: string) {
   };
 }
 
-const ORT_WEB_CDN_VERSION = '1.31.0-dev.20260914-8d85527a0';
-const baseFetch = globalThis.fetch.bind(globalThis);
-let fetchPatched = false;
-
 function configureOnnxWasmCdn() {
   env.allowLocalModels = false;
   env.useBrowserCache = true;
 
   // HuggingFace returns 404 (missing CORS header) when a request sends a
-  // *.workers.dev Referer header. Force no-referrer on all model/CDN fetches
-  // inside this worker.
+  // *.workers.dev Referer header. Force no-referrer on all model/CDN fetches.
   if (!fetchPatched) {
     fetchPatched = true;
     env.fetch = (input: RequestInfo | URL, init?: RequestInit) =>
@@ -137,7 +144,27 @@ function configureOnnxWasmCdn() {
     mjs: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.mjs`,
     wasm: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.wasm`,
   };
+  onnxEnv.wasm.simd = true;
+  const cores =
+    typeof self.navigator !== 'undefined'
+      ? self.navigator.hardwareConcurrency || 4
+      : 4;
+  onnxEnv.wasm.numThreads = Math.min(cores, 8);
   onnxEnv.wasm.proxy = false;
+}
+
+async function warmupEngine(engine: LoadedEngine): Promise<void> {
+  const tinyRgba = new Uint8ClampedArray(64 * 64 * 4);
+  tinyRgba.fill(128);
+  const tinyImg = new RawImage(tinyRgba, 64, 64, 4).rgb();
+  const processorFn = engine.processor as unknown as (
+    image: RawImage
+  ) => Promise<Record<string, unknown>>;
+  const { pixel_values } = await processorFn(tinyImg);
+  const modelFn = engine.model as unknown as (
+    inputs: Record<string, unknown>
+  ) => Promise<Record<string, unknown>>;
+  await modelFn({ pixel_values });
 }
 
 async function loadSpecificModel(
@@ -161,13 +188,28 @@ async function loadSpecificModel(
   if (backend === 'webgpu') {
     modelOptions.dtype = 'fp16';
   } else {
-    // q8 (model_quantized.onnx, ~42 MB) is 4x smaller and much faster on CPU/WASM
-    // than fp32 (~168 MB) while keeping sharp alpha masks.
     modelOptions.dtype = 'q8';
   }
 
   const model = await AutoModel.from_pretrained(modelId, modelOptions);
-  return { modelId, backend, model, processor };
+  const engine: LoadedEngine = {
+    modelId,
+    modelName: label,
+    backend,
+    model,
+    processor,
+  };
+
+  post({
+    type: 'progress',
+    progress: 96,
+    statusText: `${label} warm up ho raha hai...`,
+    modelName: label,
+    stage: 'loading',
+  });
+
+  await warmupEngine(engine);
+  return engine;
 }
 
 async function getEngine(): Promise<LoadedEngine> {
@@ -175,35 +217,36 @@ async function getEngine(): Promise<LoadedEngine> {
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
-    const hasWebGPU = await detectWebGPU();
+    const hasWebGPU = await detectWebGPU(1500);
 
     if (hasWebGPU) {
       try {
         post({
           type: 'progress',
           progress: 3,
-          statusText: 'WebGPU mil gaya! BiRefNet Lite model load ho raha hai...',
+          statusText: 'BiRefNet Lite load ho raha hai...',
           modelName: 'BiRefNet Lite',
           stage: 'loading',
         });
         const engine = await loadSpecificModel(BIREFNET_MODEL, 'webgpu', 'BiRefNet Lite');
         cachedEngine = engine;
+        post({ type: 'ready', modelName: engine.modelName, backend: engine.backend });
         return engine;
       } catch (webgpuErr) {
         console.warn('BiRefNet_lite WebGPU failed, falling back to ORMBG WASM:', webgpuErr);
         post({
           type: 'progress',
           progress: 5,
-          statusText: 'ORMBG model par switch ho rahe hain...',
+          statusText: 'ORMBG par shift ho rahe hain...',
           modelName: 'ORMBG',
           stage: 'loading',
         });
       }
     }
 
-    // Reliable Apache-2.0 fallback: onnx-community/ormbg-ONNX on WASM
     const engine = await loadSpecificModel(ORMBG_MODEL, 'wasm', 'ORMBG');
     cachedEngine = engine;
+    post({ type: 'ready', modelName: engine.modelName, backend: engine.backend });
     return engine;
   })().catch((err) => {
     loadPromise = null;
@@ -241,25 +284,26 @@ function extractAlphaMaskFromOutput(
   if (alreadyByteRange) {
     for (let i = 0; i < count; i++) {
       const v = Number(arr[i]);
-      mask[i] = v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+      mask[i] = v < 0 ? 0 : v > 255 ? 255 : (v + 0.5) | 0;
     }
   } else if (looksLikeLogits) {
     for (let i = 0; i < count; i++) {
       const logit = Number(arr[i]);
       const sig = 1 / (1 + Math.exp(-Math.max(-20, Math.min(20, logit))));
-      mask[i] = Math.round(sig * 255);
+      mask[i] = (sig * 255 + 0.5) | 0;
     }
   } else {
-    // Standard 0..1 probability mask (ORMBG / normalized BiRefNet)
     const span = max - min;
     if (span > 0.01 && (min > 0.02 || max < 0.98)) {
+      const invSpan = 255 / span;
       for (let i = 0; i < count; i++) {
-        const n = (Number(arr[i]) - min) / span;
-        mask[i] = Math.max(0, Math.min(255, Math.round(n * 255)));
+        const val = ((Number(arr[i]) - min) * invSpan + 0.5) | 0;
+        mask[i] = val < 0 ? 0 : val > 255 ? 255 : val;
       }
     } else {
       for (let i = 0; i < count; i++) {
-        mask[i] = Math.max(0, Math.min(255, Math.round(Number(arr[i]) * 255)));
+        const val = (Number(arr[i]) * 255 + 0.5) | 0;
+        mask[i] = val < 0 ? 0 : val > 255 ? 255 : val;
       }
     }
   }
@@ -272,15 +316,15 @@ async function runInferenceWithEngine(
   rgba: Uint8ClampedArray,
   width: number,
   height: number
-): Promise<{ rgbaBuffer: ArrayBuffer; modelUsed: string; backend: 'webgpu' | 'wasm' }> {
+) {
   const inputImage = new RawImage(rgba, width, height, 4);
   const rgbImage = inputImage.rgb();
 
   post({
     type: 'progress',
-    progress: 82,
+    progress: 55,
     statusText: 'AI background pehchan raha hai...',
-    modelName: engine.modelId === BIREFNET_MODEL ? 'BiRefNet Lite' : 'ORMBG',
+    modelName: engine.modelName,
     stage: 'inferring',
   });
 
@@ -306,22 +350,21 @@ async function runInferenceWithEngine(
 
   post({
     type: 'progress',
-    progress: 94,
+    progress: 88,
     statusText: 'Edges aur baalon ki detail saaf ho rahi hai...',
-    modelName: engine.modelId === BIREFNET_MODEL ? 'BiRefNet Lite' : 'ORMBG',
+    modelName: engine.modelName,
     stage: 'matting',
   });
 
-  const { mask: lowMask, width: maskW, height: maskH } = extractAlphaMaskFromOutput(
+  const { mask: rawMask, width: maskW, height: maskH } = extractAlphaMaskFromOutput(
     outputTensor.data,
     outputTensor.dims
   );
 
-  // Upscale alpha mask cleanly to full original photo resolution
-  const fullMask = resizeMaskBilinear(lowMask, maskW, maskH, width, height);
+  // Resize mask to small preview size (<=640px) for instant preview matting
+  const previewMask = resizeMaskBilinear(rawMask, maskW, maskH, width, height);
 
-  // Clean alpha matting: threshold low noise, edge smoothing, background color decontamination
-  const finalRgba = applyAlphaMattingAndDecontaminate(rgba, fullMask, width, height, {
+  const previewRgba = applyAlphaMattingAndDecontaminate(rgba, previewMask, width, height, {
     lowThreshold: 14,
     highThreshold: 244,
     featherPasses: 1,
@@ -329,46 +372,72 @@ async function runInferenceWithEngine(
   });
 
   return {
-    rgbaBuffer: finalRgba.buffer.slice(
-      finalRgba.byteOffset,
-      finalRgba.byteOffset + finalRgba.byteLength
+    previewRgbaBuffer: previewRgba.buffer.slice(
+      previewRgba.byteOffset,
+      previewRgba.byteOffset + previewRgba.byteLength
     ) as ArrayBuffer,
-    modelUsed: engine.modelId === BIREFNET_MODEL ? 'BiRefNet Lite' : 'ORMBG',
+    previewWidth: width,
+    previewHeight: height,
+    maskBuffer: rawMask.buffer.slice(
+      rawMask.byteOffset,
+      rawMask.byteOffset + rawMask.byteLength
+    ) as ArrayBuffer,
+    maskWidth: maskW,
+    maskHeight: maskH,
+    modelUsed: engine.modelName,
     backend: engine.backend,
   };
 }
 
-self.onmessage = async (event: MessageEvent<RunRequest>) => {
+self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const data = event.data;
-  if (!data || data.type !== 'remove-bg') return;
+  if (!data) return;
 
-  const startTime = performance.now();
+  if (data.type === 'preload') {
+    try {
+      await getEngine();
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      post({
+        type: 'error',
+        isPreload: true,
+        message: 'AI model preload nahi ho saka.',
+        detail: rawMsg,
+      });
+    }
+    return;
+  }
+
+  if (data.type !== 'remove-bg') return;
+
+  const rgba = new Uint8ClampedArray(data.rgbaBuffer);
+  let startTime = performance.now();
+
   try {
-    const rgba = new Uint8ClampedArray(data.rgbaBuffer);
+    const wasReady = Boolean(cachedEngine);
     let engine = await getEngine();
+    // If model finished preloading while queued, measure inference/matting cleanly
+    if (!wasReady) {
+      startTime = performance.now();
+    }
 
     try {
       const result = await runInferenceWithEngine(engine, rgba, data.width, data.height);
       post(
         {
           type: 'result',
-          rgbaBuffer: result.rgbaBuffer,
-          width: data.width,
-          height: data.height,
-          modelUsed: result.modelUsed,
-          backend: result.backend,
+          ...result,
           elapsedMs: Math.round(performance.now() - startTime),
         },
-        [result.rgbaBuffer]
+        [result.previewRgbaBuffer, result.maskBuffer]
       );
     } catch (inferErr) {
-      // If BiRefNet inference failed at runtime on WebGPU, retry cleanly with ORMBG on WASM
       if (engine.modelId === BIREFNET_MODEL) {
         console.warn('BiRefNet inference failed, retrying with ORMBG:', inferErr);
         post({
           type: 'progress',
           progress: 20,
-          statusText: 'ORMBG model par shift ho kar dobara try kar rahe hain...',
+          statusText: 'ORMBG par shift ho kar dobara try kar rahe hain...',
           modelName: 'ORMBG',
           stage: 'loading',
         });
@@ -376,6 +445,8 @@ self.onmessage = async (event: MessageEvent<RunRequest>) => {
         loadPromise = null;
         engine = await loadSpecificModel(ORMBG_MODEL, 'wasm', 'ORMBG');
         cachedEngine = engine;
+        post({ type: 'ready', modelName: engine.modelName, backend: engine.backend });
+        const fallbackStart = performance.now();
         const fallbackResult = await runInferenceWithEngine(
           engine,
           rgba,
@@ -385,14 +456,10 @@ self.onmessage = async (event: MessageEvent<RunRequest>) => {
         post(
           {
             type: 'result',
-            rgbaBuffer: fallbackResult.rgbaBuffer,
-            width: data.width,
-            height: data.height,
-            modelUsed: fallbackResult.modelUsed,
-            backend: fallbackResult.backend,
-            elapsedMs: Math.round(performance.now() - startTime),
+            ...fallbackResult,
+            elapsedMs: Math.round(performance.now() - fallbackStart),
           },
-          [fallbackResult.rgbaBuffer]
+          [fallbackResult.previewRgbaBuffer, fallbackResult.maskBuffer]
         );
       } else {
         throw inferErr;

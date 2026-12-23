@@ -29,11 +29,20 @@ export interface WorkerProgressMessage {
   stage: 'loading' | 'inferring' | 'matting';
 }
 
+export interface WorkerReadyMessage {
+  type: 'ready';
+  modelName: string;
+  backend: 'webgpu' | 'wasm';
+}
+
 export interface WorkerResultMessage {
   type: 'result';
-  rgbaBuffer: ArrayBuffer;
-  width: number;
-  height: number;
+  previewRgbaBuffer: ArrayBuffer;
+  previewWidth: number;
+  previewHeight: number;
+  maskBuffer: ArrayBuffer;
+  maskWidth: number;
+  maskHeight: number;
   modelUsed: string;
   backend: 'webgpu' | 'wasm';
   elapsedMs: number;
@@ -43,10 +52,12 @@ export interface WorkerErrorMessage {
   type: 'error';
   message: string;
   detail?: string;
+  isPreload?: boolean;
 }
 
 export type BgRemoveWorkerResponse =
   | WorkerProgressMessage
+  | WorkerReadyMessage
   | WorkerResultMessage
   | WorkerErrorMessage;
 

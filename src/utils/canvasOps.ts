@@ -16,14 +16,26 @@ export async function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-export function extractImageData(img: HTMLImageElement): ImageData {
+export function extractImageData(
+  img: HTMLImageElement,
+  maxLongSide?: number
+): ImageData {
+  let w = img.naturalWidth;
+  let h = img.naturalHeight;
+  if (maxLongSide && Math.max(w, h) > maxLongSide) {
+    const scale = maxLongSide / Math.max(w, h);
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
+  }
   const canvas = document.createElement('canvas');
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
+  canvas.width = w;
+  canvas.height = h;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas context available nahi hai.');
-  ctx.drawImage(img, 0, 0);
-  return ctx.getImageData(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  return ctx.getImageData(0, 0, w, h);
 }
 
 /**

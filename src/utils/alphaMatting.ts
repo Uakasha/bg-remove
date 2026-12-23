@@ -28,10 +28,26 @@ export function resizeMaskBilinear(
   const xRatio = srcW > 1 ? (srcW - 1) / Math.max(1, dstW - 1) : 0;
   const yRatio = srcH > 1 ? (srcH - 1) / Math.max(1, dstH - 1) : 0;
 
+  const x0Arr = new Uint32Array(dstW);
+  const x1Arr = new Uint32Array(dstW);
+  const fxArr = new Float32Array(dstW);
+  const fx1Arr = new Float32Array(dstW);
+
+  for (let x = 0; x < dstW; x++) {
+    const sx = x * xRatio;
+    const x0 = sx | 0;
+    const x1 = x0 + 1 < srcW ? x0 + 1 : srcW - 1;
+    const fx = sx - x0;
+    x0Arr[x] = x0;
+    x1Arr[x] = x1;
+    fxArr[x] = fx;
+    fx1Arr[x] = 1 - fx;
+  }
+
   for (let y = 0; y < dstH; y++) {
     const sy = y * yRatio;
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(srcH - 1, y0 + 1);
+    const y0 = sy | 0;
+    const y1 = y0 + 1 < srcH ? y0 + 1 : srcH - 1;
     const fy = sy - y0;
     const fy1 = 1 - fy;
     const row0 = y0 * srcW;
@@ -39,20 +55,14 @@ export function resizeMaskBilinear(
     const dstRow = y * dstW;
 
     for (let x = 0; x < dstW; x++) {
-      const sx = x * xRatio;
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(srcW - 1, x0 + 1);
-      const fx = sx - x0;
-      const fx1 = 1 - fx;
+      const x0 = x0Arr[x];
+      const x1 = x1Arr[x];
+      const fx = fxArr[x];
+      const fx1 = fx1Arr[x];
 
-      const v00 = srcMask[row0 + x0];
-      const v10 = srcMask[row0 + x1];
-      const v01 = srcMask[row1 + x0];
-      const v11 = srcMask[row1 + x1];
-
-      const top = v00 * fx1 + v10 * fx;
-      const bottom = v01 * fx1 + v11 * fx;
-      out[dstRow + x] = Math.round(top * fy1 + bottom * fy);
+      const top = srcMask[row0 + x0] * fx1 + srcMask[row0 + x1] * fx;
+      const bottom = srcMask[row1 + x0] * fx1 + srcMask[row1 + x1] * fx;
+      out[dstRow + x] = (top * fy1 + bottom * fy + 0.5) | 0;
     }
   }
 

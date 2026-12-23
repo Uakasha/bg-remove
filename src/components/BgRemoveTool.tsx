@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   Download,
   ImagePlus,
+  Loader2,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -15,6 +17,10 @@ import {
   type LoadedImageMeta,
   SOLID_BACKGROUNDS,
 } from '../types/studio';
+import {
+  applyAlphaMattingAndDecontaminate,
+  resizeMaskBilinear,
+} from '../utils/alphaMatting';
 import {
   canvasToBlob,
   compositeCutoutOnBackground,
@@ -31,6 +37,9 @@ import { BeforeAfterSlider } from './BeforeAfterSlider';
 import { ImageDropzone } from './ImageDropzone';
 
 type ProcessStatus = 'idle' | 'processing' | 'done' | 'error';
+type PreloadStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+const INFERENCE_MAX_LONG_SIDE = 640;
 
 const TRANSPARENT_BG: BackgroundOption = {
   id: 'transparent',
@@ -49,6 +58,10 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const [backendUsed, setBackendUsed] = useState<'webgpu' | 'wasm' | ''>('');
   const [elapsedMs, setElapsedMs] = useState<number>(0);
 
+  const [preloadStatus, setPreloadStatus] = useState<PreloadStatus>('idle');
+  const [preloadProgress, setPreloadProgress] = useState(0);
+  const [preloadDetail, setPreloadDetail] = useState<string | null>(null);
+
   const [selectedBg, setSelectedBg] = useState<BackgroundOption>(TRANSPARENT_BG);
   const [customBgUrl, setCustomBgUrl] = useState<string | null>(null);
   const [customSolidColor, setCustomSolidColor] = useState('#2563EB');
@@ -56,11 +69,31 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const [isDownloading, setIsDownloading] = useState(false);
 
   const workerRef = useRef<Worker | null>(null);
-  const cutoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewCutoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fullResCutoutRef = useRef<HTMLCanvasElement | null>(null);
+  const rawMaskRef = useRef<{
+    mask: Uint8ClampedArray;
+    width: number;
+    height: number;
+  } | null>(null);
+  const sourceImgRef = useRef<HTMLImageElement | null>(null);
+
   const sourceObjectUrlRef = useRef<string | null>(null);
   const customBgObjectUrlRef = useRef<string | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
   const customBgInputRef = useRef<HTMLInputElement>(null);
+
+  // Latest-state refs for persistent worker message handler
+  const statusRef = useRef<ProcessStatus>('idle');
+  statusRef.current = status;
+  const preloadStatusRef = useRef<PreloadStatus>('idle');
+  preloadStatusRef.current = preloadStatus;
+  const selectedBgRef = useRef<BackgroundOption>(TRANSPARENT_BG);
+  selectedBgRef.current = selectedBg;
+  const customBgUrlRef = useRef<string | null>(null);
+  customBgUrlRef.current = customBgUrl;
+  const photoSelectedAtRef = useRef<number>(0);
+  const wasPreloadedOnSelectRef = useRef<boolean>(false);
 
   const revokeUrl = (ref: React.MutableRefObject<string | null>) => {
     if (ref.current) {
@@ -69,36 +102,16 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     }
   };
 
-  useEffect(() => {
-    return () => {
-      workerRef.current?.terminate();
-      workerRef.current = null;
-      revokeUrl(sourceObjectUrlRef);
-      revokeUrl(customBgObjectUrlRef);
-      revokeUrl(previewObjectUrlRef);
-    };
-  }, []);
-
-  const ensureWorker = useCallback(() => {
-    if (!workerRef.current) {
-      workerRef.current = new Worker(
-        new URL('../workers/bgRemoveWorker.ts', import.meta.url),
-        { type: 'module' }
-      );
-    }
-    return workerRef.current;
-  }, []);
-
   const updateLivePreview = useCallback(
     async (bg: BackgroundOption, bgImgUrl: string | null) => {
-      const cutout = cutoutCanvasRef.current;
+      const cutout = previewCutoutCanvasRef.current;
       if (!cutout) return;
       try {
         const previewCanvas = await compositeCutoutOnBackground(
           cutout,
           bg,
           bgImgUrl,
-          1400
+          1200
         );
         const blob = await canvasToBlob(previewCanvas, 'image/png', 100);
         const nextUrl = URL.createObjectURL(blob);
@@ -112,83 +125,220 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     []
   );
 
+  const attachWorkerHandlers = useCallback(
+    (worker: Worker) => {
+      worker.onmessage = async (event: MessageEvent<BgRemoveWorkerResponse>) => {
+        const msg = event.data;
+
+        if (msg.type === 'progress') {
+          if (msg.stage === 'loading') {
+            setPreloadStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
+            setPreloadProgress((prev) => Math.max(prev, msg.progress));
+          }
+          if (statusRef.current === 'processing') {
+            setProgress((prev) => Math.max(prev, msg.progress));
+            setStatusText(msg.statusText);
+          }
+        } else if (msg.type === 'ready') {
+          setPreloadStatus('ready');
+          setPreloadProgress(100);
+          setPreloadDetail(null);
+          setModelUsed(msg.modelName);
+          setBackendUsed(msg.backend);
+        } else if (msg.type === 'result') {
+          const outCanvas = document.createElement('canvas');
+          outCanvas.width = msg.previewWidth;
+          outCanvas.height = msg.previewHeight;
+          const ctx = outCanvas.getContext('2d');
+          if (!ctx) {
+            setStatus('error');
+            setErrorMsg('Result canvas tayyar nahi ho saka.');
+            return;
+          }
+          const clamped = new Uint8ClampedArray(msg.previewRgbaBuffer);
+          ctx.putImageData(
+            new ImageData(clamped, msg.previewWidth, msg.previewHeight),
+            0,
+            0
+          );
+          previewCutoutCanvasRef.current = outCanvas;
+          rawMaskRef.current = {
+            mask: new Uint8ClampedArray(msg.maskBuffer),
+            width: msg.maskWidth,
+            height: msg.maskHeight,
+          };
+          fullResCutoutRef.current = null;
+
+          setPreloadStatus('ready');
+          setPreloadProgress(100);
+          setModelUsed(msg.modelUsed);
+          setBackendUsed(msg.backend);
+          setProgress(100);
+          setStatusText('Tayyar hai!');
+
+          await updateLivePreview(selectedBgRef.current, customBgUrlRef.current);
+
+          const measuredMs = wasPreloadedOnSelectRef.current
+            ? Math.round(performance.now() - photoSelectedAtRef.current)
+            : msg.elapsedMs;
+          setElapsedMs(Math.max(100, measuredMs));
+          setStatus('done');
+        } else if (msg.type === 'error') {
+          if (msg.isPreload && statusRef.current !== 'processing') {
+            setPreloadStatus('error');
+            setPreloadDetail(msg.detail ?? null);
+          } else {
+            setStatus('error');
+            setErrorMsg(msg.message);
+            setErrorDetail(msg.detail ?? null);
+          }
+        }
+      };
+
+      worker.onerror = (evt) => {
+        if (statusRef.current === 'processing') {
+          setStatus('error');
+          setErrorMsg(
+            'Background remove worker mein error aa gaya. "Dobara Koshish Karein" dabayein.'
+          );
+          setErrorDetail(evt.message || 'Worker error');
+        } else {
+          setPreloadStatus('error');
+          setPreloadDetail(evt.message || 'Worker preload error');
+        }
+      };
+    },
+    [updateLivePreview]
+  );
+
+  const ensureWorker = useCallback(() => {
+    if (!workerRef.current) {
+      const w = new Worker(
+        new URL('../workers/bgRemoveWorker.ts', import.meta.url),
+        { type: 'module' }
+      );
+      attachWorkerHandlers(w);
+      workerRef.current = w;
+    }
+    return workerRef.current;
+  }, [attachWorkerHandlers]);
+
+  const startPreload = useCallback(
+    (forceResetWorker = false) => {
+      if (forceResetWorker && workerRef.current) {
+        workerRef.current.terminate();
+        workerRef.current = null;
+      }
+      if (preloadStatusRef.current === 'ready' && !forceResetWorker) return;
+
+      setPreloadStatus('loading');
+      setPreloadProgress((prev) => (forceResetWorker ? 2 : Math.max(2, prev)));
+      setPreloadDetail(null);
+
+      // Ask browser for persistent storage so model cache isn't evicted on revisit
+      try {
+        void navigator.storage?.persist?.().catch(() => {});
+      } catch {
+        // Ignore on unsupported browsers
+      }
+
+      const worker = ensureWorker();
+      worker.postMessage({ type: 'preload' });
+    },
+    [ensureWorker]
+  );
+
+  // Preload + warm up the AI model right after first paint
   useEffect(() => {
-    if (status === 'done' && cutoutCanvasRef.current) {
+    let cancelled = false;
+    let idleHandle: number | null = null;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+    const trigger = () => {
+      if (!cancelled) startPreload(false);
+    };
+
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      idleHandle = (
+        window as Window & {
+          requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
+        }
+      ).requestIdleCallback(trigger, { timeout: 300 });
+    } else {
+      timeoutHandle = setTimeout(trigger, 80);
+    }
+
+    return () => {
+      cancelled = true;
+      if (
+        idleHandle !== null &&
+        typeof window !== 'undefined' &&
+        'cancelIdleCallback' in window
+      ) {
+        (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(
+          idleHandle
+        );
+      }
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+      }
+    };
+  }, [startPreload]);
+
+  // Clean up worker and blob URLs on unmount only
+  useEffect(() => {
+    return () => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      revokeUrl(sourceObjectUrlRef);
+      revokeUrl(customBgObjectUrlRef);
+      revokeUrl(previewObjectUrlRef);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (status === 'done' && previewCutoutCanvasRef.current) {
       void updateLivePreview(selectedBg, customBgUrl);
     }
   }, [selectedBg, customBgUrl, status, updateLivePreview]);
 
-  const runRemoval = useCallback(
-    async (meta: LoadedImageMeta, resetWorker = false) => {
+  const dispatchRemovalToWorker = useCallback(
+    (img: HTMLImageElement, resetWorker = false) => {
       try {
+        const isReadyNow = preloadStatusRef.current === 'ready' && !resetWorker;
+        wasPreloadedOnSelectRef.current = isReadyNow;
+
         setStatus('processing');
-        setProgress(2);
-        setStatusText('AI engine start ho raha hai...');
+        setProgress(isReadyNow ? 25 : Math.max(5, preloadProgress));
+        setStatusText(
+          isReadyNow
+            ? 'AI background remove kar raha hai...'
+            : 'AI model tayyar ho raha hai, photo khud process hogi...'
+        );
         setErrorMsg(null);
         setErrorDetail(null);
 
         if (resetWorker && workerRef.current) {
           workerRef.current.terminate();
           workerRef.current = null;
+          setPreloadStatus('loading');
+          setPreloadProgress(2);
         }
 
-        const img = await loadImageElement(meta.objectUrl);
-        const imgData = extractImageData(img);
-
+        const smallImgData = extractImageData(img, INFERENCE_MAX_LONG_SIDE);
         const worker = ensureWorker();
 
-        worker.onmessage = async (event: MessageEvent<BgRemoveWorkerResponse>) => {
-          const msg = event.data;
-          if (msg.type === 'progress') {
-            setProgress((prev) => Math.max(prev, msg.progress));
-            setStatusText(msg.statusText);
-          } else if (msg.type === 'result') {
-            const outCanvas = document.createElement('canvas');
-            outCanvas.width = msg.width;
-            outCanvas.height = msg.height;
-            const ctx = outCanvas.getContext('2d');
-            if (!ctx) {
-              setStatus('error');
-              setErrorMsg('Result canvas tayyar nahi ho saka.');
-              return;
-            }
-            const clamped = new Uint8ClampedArray(msg.rgbaBuffer);
-            ctx.putImageData(new ImageData(clamped, msg.width, msg.height), 0, 0);
-            cutoutCanvasRef.current = outCanvas;
-
-            setModelUsed(msg.modelUsed);
-            setBackendUsed(msg.backend);
-            setElapsedMs(msg.elapsedMs);
-            setProgress(100);
-            setStatusText('Tayyar hai!');
-            setStatus('done');
-            await updateLivePreview(selectedBg, customBgUrl);
-          } else if (msg.type === 'error') {
-            setStatus('error');
-            setErrorMsg(msg.message);
-            setErrorDetail(msg.detail ?? null);
-          }
-        };
-
-        worker.onerror = (evt) => {
-          setStatus('error');
-          setErrorMsg(
-            'Background remove worker mein error aa gaya. "Dobara Koshish Karein" dabayein.'
-          );
-          setErrorDetail(evt.message || 'Worker error');
-        };
-
-        const transferableBuffer = imgData.data.buffer.slice(
-          imgData.data.byteOffset,
-          imgData.data.byteOffset + imgData.data.byteLength
+        const transferableBuffer = smallImgData.data.buffer.slice(
+          smallImgData.data.byteOffset,
+          smallImgData.data.byteOffset + smallImgData.data.byteLength
         ) as ArrayBuffer;
 
         worker.postMessage(
           {
             type: 'remove-bg',
             rgbaBuffer: transferableBuffer,
-            width: imgData.width,
-            height: imgData.height,
+            width: smallImgData.width,
+            height: smallImgData.height,
           },
           [transferableBuffer]
         );
@@ -198,11 +348,12 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         setErrorDetail(err instanceof Error ? err.message : String(err));
       }
     },
-    [ensureWorker, selectedBg, customBgUrl, updateLivePreview]
+    [ensureWorker, preloadProgress]
   );
 
   const handleFileSelected = useCallback(
     async (file: File) => {
+      photoSelectedAtRef.current = performance.now();
       try {
         const objectUrl = URL.createObjectURL(file);
         const img = await loadImageElement(objectUrl);
@@ -210,7 +361,10 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         revokeUrl(sourceObjectUrlRef);
         revokeUrl(previewObjectUrlRef);
         sourceObjectUrlRef.current = objectUrl;
-        cutoutCanvasRef.current = null;
+        sourceImgRef.current = img;
+        previewCutoutCanvasRef.current = null;
+        fullResCutoutRef.current = null;
+        rawMaskRef.current = null;
         setPreviewAfterUrl(null);
         setSelectedBg(TRANSPARENT_BG);
 
@@ -223,13 +377,13 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           objectUrl,
         };
         setImageMeta(meta);
-        void runRemoval(meta);
+        dispatchRemovalToWorker(img, preloadStatusRef.current === 'error');
       } catch {
         setErrorMsg('Yeh photo khol nahi saki. Koi doosri JPG/PNG/WEBP file chunein.');
         setStatus('error');
       }
     },
-    [runRemoval]
+    [dispatchRemovalToWorker]
   );
 
   const handleCustomBgFile = (file: File | null | undefined) => {
@@ -241,13 +395,72 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     setSelectedBg({ id: 'custom', label: 'Custom Photo', type: 'custom', customUrl: url });
   };
 
+  const getOrBuildFullResCutout = useCallback((): HTMLCanvasElement | null => {
+    if (fullResCutoutRef.current) return fullResCutoutRef.current;
+    const sourceImg = sourceImgRef.current;
+    const rawMask = rawMaskRef.current;
+    const previewCutout = previewCutoutCanvasRef.current;
+
+    if (!sourceImg || !rawMask) return previewCutout;
+
+    const fullW = sourceImg.naturalWidth;
+    const fullH = sourceImg.naturalHeight;
+
+    // If original photo is already <= inference resolution, reuse preview cutout directly
+    if (
+      previewCutout &&
+      previewCutout.width === fullW &&
+      previewCutout.height === fullH
+    ) {
+      fullResCutoutRef.current = previewCutout;
+      return previewCutout;
+    }
+
+    const fullImgData = extractImageData(sourceImg);
+    const fullMask = resizeMaskBilinear(
+      rawMask.mask,
+      rawMask.width,
+      rawMask.height,
+      fullW,
+      fullH
+    );
+    const fullMattedRgba = applyAlphaMattingAndDecontaminate(
+      fullImgData.data,
+      fullMask,
+      fullW,
+      fullH,
+      {
+        lowThreshold: 14,
+        highThreshold: 244,
+        featherPasses: 1,
+        decontaminateStrength: 0.85,
+      }
+    );
+
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = fullW;
+    fullCanvas.height = fullH;
+    const ctx = fullCanvas.getContext('2d');
+    if (!ctx) return previewCutout;
+
+    const outClamped = new Uint8ClampedArray(fullMattedRgba.length);
+    outClamped.set(fullMattedRgba);
+    ctx.putImageData(new ImageData(outClamped, fullW, fullH), 0, 0);
+    fullResCutoutRef.current = fullCanvas;
+    return fullCanvas;
+  }, []);
+
   const handleDownload = async () => {
-    const cutout = cutoutCanvasRef.current;
-    if (!cutout || !imageMeta) return;
+    if (!imageMeta) return;
     try {
       setIsDownloading(true);
+      // Let button UI paint loading label cleanly before heavy full-res matting
+      await new Promise((r) => setTimeout(r, 16));
+      const fullCutout = getOrBuildFullResCutout();
+      if (!fullCutout) return;
+
       const fullCanvas = await compositeCutoutOnBackground(
-        cutout,
+        fullCutout,
         selectedBg,
         customBgUrl
       );
@@ -264,11 +477,13 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   };
 
   const handleReset = () => {
-    workerRef.current?.terminate();
-    workerRef.current = null;
+    // Keep the loaded AI worker + cached model alive for fast repeat photos!
     revokeUrl(sourceObjectUrlRef);
     revokeUrl(previewObjectUrlRef);
-    cutoutCanvasRef.current = null;
+    sourceImgRef.current = null;
+    previewCutoutCanvasRef.current = null;
+    fullResCutoutRef.current = null;
+    rawMaskRef.current = null;
     setImageMeta(null);
     setPreviewAfterUrl(null);
     setStatus('idle');
@@ -279,6 +494,45 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     setSelectedBg(TRANSPARENT_BG);
   };
 
+  const renderPreloadStatusPill = () => {
+    if (preloadStatus === 'ready') {
+      return (
+        <div
+          data-testid="ai-status-pill"
+          className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-50 border border-emerald-200/90 text-emerald-800 text-xs sm:text-sm font-semibold"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+          <span>AI Tayyar Hai ✓ Ab Photo Chunein</span>
+        </div>
+      );
+    }
+
+    if (preloadStatus === 'error') {
+      return (
+        <button
+          type="button"
+          data-testid="ai-status-pill"
+          onClick={() => startPreload(true)}
+          title={preloadDetail ?? undefined}
+          className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm font-semibold hover:bg-rose-100/70 transition-colors cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+          <span>AI Model Load Nahi Hua — Dobara Try Karein</span>
+        </button>
+      );
+    }
+
+    return (
+      <div
+        data-testid="ai-status-pill"
+        className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-blue-50 border border-blue-200/90 text-blue-800 text-xs sm:text-sm font-semibold tabular-nums"
+      >
+        <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" aria-hidden="true" />
+        <span>AI Model Load Ho Raha Hai… {preloadProgress}%</span>
+      </div>
+    );
+  };
+
   if (!imageMeta) {
     return (
       <ImageDropzone
@@ -287,6 +541,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         subtitle="Drag & drop karein, gallery se chunein, ya Ctrl+V se paste karein"
         accentNote="JPG · PNG · WEBP · Full-resolution PNG · Free & No Watermark"
         enablePaste={isActive}
+        statusBanner={renderPreloadStatusPill()}
       />
     );
   }
@@ -320,7 +575,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                   Background Remove Ho Raha Hai
                 </h2>
                 <p className="mt-1.5 text-sm sm:text-base text-slate-600">
-                  {statusText || 'AI model load ho raha hai...'}
+                  {statusText || 'AI background remove kar raha hai...'}
                 </p>
               </div>
 
@@ -338,14 +593,16 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                   className="w-full h-3 rounded-full bg-slate-100 overflow-hidden"
                 >
                   <div
-                    className="h-full rounded-full bg-blue-600 transition-[width] duration-300 ease-out"
+                    className="h-full rounded-full bg-blue-600 transition-[width] duration-200 ease-out"
                     style={{ width: `${Math.max(4, progress)}%` }}
                   />
                 </div>
               </div>
 
               <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
-                Pehli baar model browser cache mein save hota hai taake agli baar foran kaam kare.
+                {preloadStatus === 'ready'
+                  ? 'AI model tayyar hai — result abhi aane wala hai.'
+                  : 'Pehli baar model browser cache mein save hota hai taake agli baar foran kaam kare.'}
               </p>
 
               <button
@@ -391,7 +648,12 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               <div className="pt-2 flex flex-wrap gap-3">
                 <button
                   type="button"
-                  onClick={() => void runRemoval(imageMeta, true)}
+                  onClick={() => {
+                    if (sourceImgRef.current) {
+                      photoSelectedAtRef.current = performance.now();
+                      dispatchRemovalToWorker(sourceImgRef.current, true);
+                    }
+                  }}
                   className="inline-flex items-center gap-2 min-h-[46px] px-5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 active:scale-[0.98] transition-all cursor-pointer"
                 >
                   <RefreshCw className="w-4 h-4" aria-hidden="true" />
@@ -430,7 +692,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               <span>
                 {imageMeta.width} × {imageMeta.height} px · {formatFileSize(imageMeta.sizeBytes)}
               </span>
-              <span>
+              <span data-testid="bg-timing">
                 {modelUsed}
                 {backendUsed ? ` (${backendUsed.toUpperCase()})` : ''} · {(elapsedMs / 1000).toFixed(1)}s
               </span>

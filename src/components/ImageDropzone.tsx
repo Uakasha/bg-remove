@@ -10,6 +10,7 @@ interface ImageDropzoneProps {
   accentNote?: string;
   enablePaste?: boolean;
   disabled?: boolean;
+  statusBanner?: React.ReactNode;
 }
 
 export function ImageDropzone({
@@ -19,6 +20,7 @@ export function ImageDropzone({
   accentNote = 'JPG · PNG · WEBP',
   enablePaste = true,
   disabled = false,
+  statusBanner,
 }: ImageDropzoneProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -80,6 +82,9 @@ export function ImageDropzone({
 
   return (
     <div className="w-full">
+      {statusBanner && (
+        <div className="mb-3.5 flex justify-center">{statusBanner}</div>
+      )}
       <div
         onDragOver={(e) => {
           e.preventDefault();
