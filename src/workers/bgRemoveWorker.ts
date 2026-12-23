@@ -100,19 +100,32 @@ function makeProgressTracker(modelLabel: string) {
   };
 }
 
+const ORT_WEB_CDN_VERSION = '1.31.0-dev.20260914-8d85527a0';
+const baseFetch = globalThis.fetch.bind(globalThis);
+let fetchPatched = false;
+
 function configureOnnxWasmCdn() {
   env.allowLocalModels = false;
   env.useBrowserCache = true;
 
+  // HuggingFace returns 404 (missing CORS header) when a request sends a
+  // *.workers.dev Referer header. Force no-referrer on all model/CDN fetches
+  // inside this worker.
+  if (!fetchPatched) {
+    fetchPatched = true;
+    env.fetch = (input: RequestInfo | URL, init?: RequestInit) =>
+      baseFetch(input, { ...init, referrerPolicy: 'no-referrer' });
+  }
+
   const onnxEnv = env.backends?.onnx;
   if (!onnxEnv?.wasm) return;
 
-  // @huggingface/transformers@4.3.2 loads its WASM runtime from onnxruntime-web
-  // (its own npm dist/ no longer ships .wasm binaries, which would 404 on CDN).
-  const ortVersion = onnxEnv.versions?.web || '1.31.0-dev.20260914-8d85527a0';
+  // @huggingface/transformers@4.3.2 ships NO .wasm binaries in its npm dist/
+  // folder; the ONNX Runtime WASM files live in onnxruntime-web on jsDelivr.
+  const ortVersion = onnxEnv.versions?.web || ORT_WEB_CDN_VERSION;
   const cdnPrefix = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ortVersion}/dist/`;
 
-  // Older Safari (<26) without WebGPU needs the non-asyncify WASM binary
+  // Older Safari (<26) without WebGPU needs the non-asyncify WASM binary.
   const ua = typeof self.navigator !== 'undefined' ? self.navigator.userAgent : '';
   const isSafariBelow26 =
     /Safari\//.test(ua) &&
@@ -148,7 +161,9 @@ async function loadSpecificModel(
   if (backend === 'webgpu') {
     modelOptions.dtype = 'fp16';
   } else {
-    modelOptions.dtype = 'fp32';
+    // q8 (model_quantized.onnx, ~42 MB) is 4x smaller and much faster on CPU/WASM
+    // than fp32 (~168 MB) while keeping sharp alpha masks.
+    modelOptions.dtype = 'q8';
   }
 
   const model = await AutoModel.from_pretrained(modelId, modelOptions);
