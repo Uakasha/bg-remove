@@ -1,0 +1,6 @@
+{
+  "name": "BG Remove",
+  "description": "Free in-browser AI Background Remover aur 4K Photo Converter. Aap ki photo aap ke mobile/browser mein hi process hoti hai, server par upload nahi hoti.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
