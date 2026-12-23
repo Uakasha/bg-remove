@@ -33,6 +33,31 @@ export interface WorkerReadyMessage {
   type: 'ready';
   modelName: string;
   backend: 'webgpu' | 'wasm';
+  diagnostics?: {
+    crossOriginIsolated: boolean;
+    hardwareConcurrency: number;
+    numThreads: number;
+    simd: boolean | string;
+    dtype: string;
+  };
+}
+
+export interface WorkerProfileStats {
+  rawToRgbMs: number;
+  processorMs: number;
+  modelMs: number;
+  extractMaskMs: number;
+  resizeMaskMs: number;
+  mattingMs: number;
+  workerTotalMs: number;
+  inputWidth: number;
+  inputHeight: number;
+  maskWidth: number;
+  maskHeight: number;
+  numThreads: number;
+  simd: boolean | string;
+  crossOriginIsolated: boolean;
+  dtype: string;
 }
 
 export interface WorkerResultMessage {
@@ -46,6 +71,7 @@ export interface WorkerResultMessage {
   modelUsed: string;
   backend: 'webgpu' | 'wasm';
   elapsedMs: number;
+  profile?: WorkerProfileStats;
 }
 
 export interface WorkerErrorMessage {

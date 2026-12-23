@@ -108,11 +108,15 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
           globIgnores: ['**/*.wasm', '**/*ort-wasm*'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           navigateFallbackDenylist: [
             /^\/api\//,
+            /^\/assets\//,
             /^https?:\/\/cdn\.jsdelivr\.net\//i,
             /^https?:\/\/huggingface\.co\//i,
             /^https?:\/\/[^/]*\.hf\.co\//i,

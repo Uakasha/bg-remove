@@ -35,11 +35,58 @@ import {
 } from '../utils/imageMath';
 import { BeforeAfterSlider } from './BeforeAfterSlider';
 import { ImageDropzone } from './ImageDropzone';
+import bgRemoveWorkerUrl from '../workers/bgRemoveWorker.ts?worker&url';
 
 type ProcessStatus = 'idle' | 'processing' | 'done' | 'error';
 type PreloadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
-const INFERENCE_MAX_LONG_SIDE = 640;
+function getBenchOverrides() {
+  if (typeof window === 'undefined') return {};
+  const params = new URLSearchParams(window.location.search);
+  const dtype = params.get('bench_dtype') || undefined;
+  const sizeRaw = params.get('bench_size');
+  const size = sizeRaw ? Number(sizeRaw) : undefined;
+  const threadsRaw = params.get('bench_threads');
+  const numThreads = threadsRaw ? Number(threadsRaw) : undefined;
+  const simdRaw = params.get('bench_simd');
+  const simd: boolean | 'relaxed' | undefined =
+    simdRaw === 'relaxed'
+      ? 'relaxed'
+      : simdRaw === 'false'
+        ? false
+        : simdRaw === 'true'
+          ? true
+          : undefined;
+  return { dtype, size, numThreads, simd };
+}
+
+function getDefaultInferenceLongSide(backend: 'webgpu' | 'wasm' | ''): number {
+  const { size } = getBenchOverrides();
+  if (size && Number.isFinite(size) && size >= 256) return size;
+  return backend === 'webgpu' ? 640 : 512;
+}
+
+const SW_RELOAD_RECOVERY_KEY = 'bg_sw_reload_recovery';
+
+async function clearStaleServiceWorkerCaches(): Promise<void> {
+  try {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+    }
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      const keys = await caches.keys();
+      // Preserve 'transformers-cache' so cached ONNX model weights stay intact
+      await Promise.all(
+        keys
+          .filter((k) => !k.includes('transformers'))
+          .map((k) => caches.delete(k).catch(() => false))
+      );
+    }
+  } catch {
+    // Ignore SW/Cache cleanup failures
+  }
+}
 
 const TRANSPARENT_BG: BackgroundOption = {
   id: 'transparent',
@@ -88,12 +135,33 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   statusRef.current = status;
   const preloadStatusRef = useRef<PreloadStatus>('idle');
   preloadStatusRef.current = preloadStatus;
+  const backendUsedRef = useRef<'webgpu' | 'wasm' | ''>('');
+  backendUsedRef.current = backendUsed;
   const selectedBgRef = useRef<BackgroundOption>(TRANSPARENT_BG);
   selectedBgRef.current = selectedBg;
   const customBgUrlRef = useRef<string | null>(null);
   customBgUrlRef.current = customBgUrl;
   const photoSelectedAtRef = useRef<number>(0);
   const wasPreloadedOnSelectRef = useRef<boolean>(false);
+  const extractSmallMsRef = useRef<number>(0);
+  const skipNextBgEffectRef = useRef<boolean>(false);
+
+  const workerRetryAttemptedRef = useRef<boolean>(false);
+  const isRecoveringRef = useRef<boolean>(false);
+  const preloadWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dispatchRef = useRef<
+    (img: HTMLImageElement, resetWorker?: boolean, cacheBust?: boolean) => void
+  >(() => {});
+  const startPreloadRef = useRef<
+    (forceResetWorker?: boolean, cacheBust?: boolean) => void
+  >(() => {});
+
+  const clearPreloadWatchdog = useCallback(() => {
+    if (preloadWatchdogRef.current !== null) {
+      clearTimeout(preloadWatchdogRef.current);
+      preloadWatchdogRef.current = null;
+    }
+  }, []);
 
   const revokeUrl = (ref: React.MutableRefObject<string | null>) => {
     if (ref.current) {
@@ -107,12 +175,10 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       const cutout = previewCutoutCanvasRef.current;
       if (!cutout) return;
       try {
-        const previewCanvas = await compositeCutoutOnBackground(
-          cutout,
-          bg,
-          bgImgUrl,
-          1200
-        );
+        const previewCanvas =
+          bg.type === 'transparent'
+            ? cutout
+            : await compositeCutoutOnBackground(cutout, bg, bgImgUrl, 1200);
         const blob = await canvasToBlob(previewCanvas, 'image/png', 100);
         const nextUrl = URL.createObjectURL(blob);
         revokeUrl(previewObjectUrlRef);
@@ -125,10 +191,73 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     []
   );
 
+  const recoverFromWorkerFailure = useCallback(
+    async (reason: string) => {
+      if (isRecoveringRef.current) return;
+      isRecoveringRef.current = true;
+      clearPreloadWatchdog();
+
+      try {
+        workerRef.current?.terminate();
+        workerRef.current = null;
+
+        if (!workerRetryAttemptedRef.current) {
+          workerRetryAttemptedRef.current = true;
+          await clearStaleServiceWorkerCaches();
+
+          if (statusRef.current === 'processing' && sourceImgRef.current) {
+            setStatusText('AI engine dobara connect ho raha hai...');
+            isRecoveringRef.current = false;
+            dispatchRef.current(sourceImgRef.current, false, true);
+            return;
+          }
+
+          isRecoveringRef.current = false;
+          startPreloadRef.current(false, true);
+          return;
+        }
+
+        // Second failure: likely stale cached index.html pointing to deleted worker hash on server
+        let alreadyReloaded = false;
+        try {
+          alreadyReloaded = sessionStorage.getItem(SW_RELOAD_RECOVERY_KEY) === '1';
+        } catch {
+          alreadyReloaded = false;
+        }
+
+        if (!alreadyReloaded) {
+          await clearStaleServiceWorkerCaches();
+          try {
+            sessionStorage.setItem(SW_RELOAD_RECOVERY_KEY, '1');
+          } catch {
+            // Ignore storage restrictions
+          }
+          window.location.reload();
+          return;
+        }
+
+        if (statusRef.current === 'processing') {
+          setStatus('error');
+          setErrorMsg(
+            'Background remove worker mein error aa gaya. "Dobara Koshish Karein" dabayein.'
+          );
+          setErrorDetail(reason);
+        } else {
+          setPreloadStatus('error');
+          setPreloadDetail(reason);
+        }
+      } finally {
+        isRecoveringRef.current = false;
+      }
+    },
+    [clearPreloadWatchdog]
+  );
+
   const attachWorkerHandlers = useCallback(
     (worker: Worker) => {
       worker.onmessage = async (event: MessageEvent<BgRemoveWorkerResponse>) => {
         const msg = event.data;
+        clearPreloadWatchdog();
 
         if (msg.type === 'progress') {
           if (msg.stage === 'loading') {
@@ -140,12 +269,28 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             setStatusText(msg.statusText);
           }
         } else if (msg.type === 'ready') {
+          workerRetryAttemptedRef.current = false;
+          try {
+            sessionStorage.removeItem(SW_RELOAD_RECOVERY_KEY);
+          } catch {
+            // Ignore
+          }
           setPreloadStatus('ready');
           setPreloadProgress(100);
           setPreloadDetail(null);
           setModelUsed(msg.modelName);
           setBackendUsed(msg.backend);
+          if (msg.diagnostics) {
+            (window as unknown as Record<string, unknown>).__BG_DIAG__ = msg.diagnostics;
+          }
         } else if (msg.type === 'result') {
+          workerRetryAttemptedRef.current = false;
+          try {
+            sessionStorage.removeItem(SW_RELOAD_RECOVERY_KEY);
+          } catch {
+            // Ignore
+          }
+          const tCanvasStart = performance.now();
           const outCanvas = document.createElement('canvas');
           outCanvas.width = msg.previewWidth;
           outCanvas.height = msg.previewHeight;
@@ -176,11 +321,24 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           setProgress(100);
           setStatusText('Tayyar hai!');
 
+          const tPrevStart = performance.now();
           await updateLivePreview(selectedBgRef.current, customBgUrlRef.current);
+          const tPrevEnd = performance.now();
 
           const measuredMs = wasPreloadedOnSelectRef.current
             ? Math.round(performance.now() - photoSelectedAtRef.current)
             : msg.elapsedMs;
+
+          const profilePayload = {
+            totalMs: measuredMs,
+            extractSmallMs: extractSmallMsRef.current,
+            canvasPutMs: Math.round(tPrevStart - tCanvasStart),
+            previewCompositeMs: Math.round(tPrevEnd - tPrevStart),
+            ...msg.profile,
+          };
+          (window as unknown as Record<string, unknown>).__BG_PROFILE__ = profilePayload;
+
+          skipNextBgEffectRef.current = true;
           setElapsedMs(Math.max(100, measuredMs));
           setStatus('done');
         } else if (msg.type === 'error') {
@@ -196,43 +354,39 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       };
 
       worker.onerror = (evt) => {
-        if (statusRef.current === 'processing') {
-          setStatus('error');
-          setErrorMsg(
-            'Background remove worker mein error aa gaya. "Dobara Koshish Karein" dabayein.'
-          );
-          setErrorDetail(evt.message || 'Worker error');
-        } else {
-          setPreloadStatus('error');
-          setPreloadDetail(evt.message || 'Worker preload error');
-        }
+        evt.preventDefault?.();
+        void recoverFromWorkerFailure(evt.message || 'Worker script load error');
       };
     },
-    [updateLivePreview]
+    [clearPreloadWatchdog, recoverFromWorkerFailure, updateLivePreview]
   );
 
-  const ensureWorker = useCallback(() => {
-    if (!workerRef.current) {
-      const w = new Worker(
-        new URL('../workers/bgRemoveWorker.ts', import.meta.url),
-        { type: 'module' }
-      );
-      attachWorkerHandlers(w);
-      workerRef.current = w;
-    }
-    return workerRef.current;
-  }, [attachWorkerHandlers]);
+  const ensureWorker = useCallback(
+    (cacheBust = false) => {
+      if (!workerRef.current) {
+        const url = cacheBust
+          ? `${bgRemoveWorkerUrl}${bgRemoveWorkerUrl.includes('?') ? '&' : '?'}v=${Date.now()}`
+          : bgRemoveWorkerUrl;
+        const w = new Worker(url, { type: 'module' });
+        attachWorkerHandlers(w);
+        workerRef.current = w;
+      }
+      return workerRef.current;
+    },
+    [attachWorkerHandlers]
+  );
 
   const startPreload = useCallback(
-    (forceResetWorker = false) => {
+    (forceResetWorker = false, cacheBust = false) => {
       if (forceResetWorker && workerRef.current) {
         workerRef.current.terminate();
         workerRef.current = null;
+        workerRetryAttemptedRef.current = false;
       }
-      if (preloadStatusRef.current === 'ready' && !forceResetWorker) return;
+      if (preloadStatusRef.current === 'ready' && !forceResetWorker && !cacheBust) return;
 
       setPreloadStatus('loading');
-      setPreloadProgress((prev) => (forceResetWorker ? 2 : Math.max(2, prev)));
+      setPreloadProgress((prev) => (forceResetWorker || cacheBust ? 2 : Math.max(2, prev)));
       setPreloadDetail(null);
 
       // Ask browser for persistent storage so model cache isn't evicted on revisit
@@ -242,20 +396,36 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         // Ignore on unsupported browsers
       }
 
-      const worker = ensureWorker();
-      worker.postMessage({ type: 'preload' });
-    },
-    [ensureWorker]
-  );
+      clearPreloadWatchdog();
+      preloadWatchdogRef.current = setTimeout(() => {
+        if (preloadStatusRef.current === 'loading') {
+          void recoverFromWorkerFailure('Worker preload did not respond in time');
+        }
+      }, 15000);
 
-  // Preload + warm up the AI model right after first paint
+      try {
+        const { dtype, numThreads, simd } = getBenchOverrides();
+        const worker = ensureWorker(cacheBust);
+        worker.postMessage({
+          type: 'preload',
+          bench: { dtype, numThreads, simd },
+        });
+      } catch (err) {
+        void recoverFromWorkerFailure(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [clearPreloadWatchdog, ensureWorker, recoverFromWorkerFailure]
+  );
+  startPreloadRef.current = startPreload;
+
+  // Preload + warm up the AI model on EVERY page load (including reloads)
   useEffect(() => {
     let cancelled = false;
     let idleHandle: number | null = null;
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
 
     const trigger = () => {
-      if (!cancelled) startPreload(false);
+      if (!cancelled) startPreload(false, false);
     };
 
     if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
@@ -263,13 +433,14 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         window as Window & {
           requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
         }
-      ).requestIdleCallback(trigger, { timeout: 300 });
+      ).requestIdleCallback(trigger, { timeout: 200 });
     } else {
-      timeoutHandle = setTimeout(trigger, 80);
+      timeoutHandle = setTimeout(trigger, 50);
     }
 
     return () => {
       cancelled = true;
+      clearPreloadWatchdog();
       if (
         idleHandle !== null &&
         typeof window !== 'undefined' &&
@@ -283,29 +454,35 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         clearTimeout(timeoutHandle);
       }
     };
-  }, [startPreload]);
+  }, [clearPreloadWatchdog, startPreload]);
 
   // Clean up worker and blob URLs on unmount only
   useEffect(() => {
     return () => {
+      clearPreloadWatchdog();
       workerRef.current?.terminate();
       workerRef.current = null;
       revokeUrl(sourceObjectUrlRef);
       revokeUrl(customBgObjectUrlRef);
       revokeUrl(previewObjectUrlRef);
     };
-  }, []);
+  }, [clearPreloadWatchdog]);
 
   useEffect(() => {
+    if (skipNextBgEffectRef.current) {
+      skipNextBgEffectRef.current = false;
+      return;
+    }
     if (status === 'done' && previewCutoutCanvasRef.current) {
       void updateLivePreview(selectedBg, customBgUrl);
     }
   }, [selectedBg, customBgUrl, status, updateLivePreview]);
 
   const dispatchRemovalToWorker = useCallback(
-    (img: HTMLImageElement, resetWorker = false) => {
+    (img: HTMLImageElement, resetWorker = false, cacheBust = false) => {
       try {
-        const isReadyNow = preloadStatusRef.current === 'ready' && !resetWorker;
+        const isReadyNow =
+          preloadStatusRef.current === 'ready' && !resetWorker && !cacheBust;
         wasPreloadedOnSelectRef.current = isReadyNow;
 
         setStatus('processing');
@@ -318,15 +495,23 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         setErrorMsg(null);
         setErrorDetail(null);
 
-        if (resetWorker && workerRef.current) {
+        if ((resetWorker || cacheBust) && workerRef.current) {
           workerRef.current.terminate();
           workerRef.current = null;
           setPreloadStatus('loading');
           setPreloadProgress(2);
         }
+        if (resetWorker) {
+          workerRetryAttemptedRef.current = false;
+        }
 
-        const smallImgData = extractImageData(img, INFERENCE_MAX_LONG_SIDE);
-        const worker = ensureWorker();
+        const tExtract0 = performance.now();
+        const maxLongSide = getDefaultInferenceLongSide(backendUsedRef.current);
+        const smallImgData = extractImageData(img, maxLongSide);
+        extractSmallMsRef.current = Math.round(performance.now() - tExtract0);
+
+        const { dtype, numThreads, simd } = getBenchOverrides();
+        const worker = ensureWorker(cacheBust);
 
         const transferableBuffer = smallImgData.data.buffer.slice(
           smallImgData.data.byteOffset,
@@ -339,17 +524,23 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             rgbaBuffer: transferableBuffer,
             width: smallImgData.width,
             height: smallImgData.height,
+            bench: { dtype, numThreads, simd },
           },
           [transferableBuffer]
         );
       } catch (err) {
+        if (!workerRetryAttemptedRef.current) {
+          void recoverFromWorkerFailure(err instanceof Error ? err.message : String(err));
+          return;
+        }
         setStatus('error');
         setErrorMsg('Photo process karne mein masla aaya. Dobara koshish karein.');
         setErrorDetail(err instanceof Error ? err.message : String(err));
       }
     },
-    [ensureWorker, preloadProgress]
+    [ensureWorker, preloadProgress, recoverFromWorkerFailure]
   );
+  dispatchRef.current = dispatchRemovalToWorker;
 
   const handleFileSelected = useCallback(
     async (file: File) => {
@@ -377,7 +568,11 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           objectUrl,
         };
         setImageMeta(meta);
-        dispatchRemovalToWorker(img, preloadStatusRef.current === 'error');
+        dispatchRemovalToWorker(
+          img,
+          preloadStatusRef.current === 'error',
+          preloadStatusRef.current === 'error'
+        );
       } catch {
         setErrorMsg('Yeh photo khol nahi saki. Koi doosri JPG/PNG/WEBP file chunein.');
         setStatus('error');
@@ -512,7 +707,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         <button
           type="button"
           data-testid="ai-status-pill"
-          onClick={() => startPreload(true)}
+          onClick={() => startPreload(true, true)}
           title={preloadDetail ?? undefined}
           className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm font-semibold hover:bg-rose-100/70 transition-colors cursor-pointer"
         >
@@ -651,7 +846,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                   onClick={() => {
                     if (sourceImgRef.current) {
                       photoSelectedAtRef.current = performance.now();
-                      dispatchRemovalToWorker(sourceImgRef.current, true);
+                      dispatchRemovalToWorker(sourceImgRef.current, true, true);
                     }
                   }}
                   className="inline-flex items-center gap-2 min-h-[46px] px-5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 active:scale-[0.98] transition-all cursor-pointer"

@@ -15,19 +15,27 @@ const BIREFNET_MODEL = 'onnx-community/BiRefNet_lite-ONNX';
 const ORMBG_MODEL = 'onnx-community/ormbg-ONNX';
 const ORT_WEB_CDN_VERSION = '1.31.0-dev.20260914-8d85527a0';
 
+type BenchOptions = {
+  dtype?: string;
+  numThreads?: number;
+  simd?: boolean | 'relaxed';
+};
+
 type WorkerRequest =
-  | { type: 'preload' }
+  | { type: 'preload'; bench?: BenchOptions }
   | {
       type: 'remove-bg';
       rgbaBuffer: ArrayBuffer;
       width: number;
       height: number;
+      bench?: BenchOptions;
     };
 
 interface LoadedEngine {
   modelId: string;
   modelName: string;
   backend: 'webgpu' | 'wasm';
+  dtype: string;
   model: Awaited<ReturnType<typeof AutoModel.from_pretrained>>;
   processor: Awaited<ReturnType<typeof AutoProcessor.from_pretrained>>;
 }
@@ -112,7 +120,7 @@ function makeProgressTracker(modelLabel: string) {
   };
 }
 
-function configureOnnxWasmCdn() {
+function configureOnnxWasmCdn(bench?: BenchOptions) {
   env.allowLocalModels = false;
   env.useBrowserCache = true;
 
@@ -144,13 +152,24 @@ function configureOnnxWasmCdn() {
     mjs: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.mjs`,
     wasm: `${cdnPrefix}ort-wasm-simd-threaded${suffix}.wasm`,
   };
-  onnxEnv.wasm.simd = true;
+  onnxEnv.wasm.simd = bench?.simd ?? true;
   const cores =
     typeof self.navigator !== 'undefined'
       ? self.navigator.hardwareConcurrency || 4
       : 4;
-  onnxEnv.wasm.numThreads = Math.min(cores, 8);
+  onnxEnv.wasm.numThreads = bench?.numThreads ?? Math.min(cores, 8);
   onnxEnv.wasm.proxy = false;
+}
+
+function readDiagnostics(dtype: string) {
+  const onnxWasm = env.backends?.onnx?.wasm;
+  return {
+    crossOriginIsolated: Boolean(self.crossOriginIsolated),
+    hardwareConcurrency: self.navigator?.hardwareConcurrency || 1,
+    numThreads: Number(onnxWasm?.numThreads ?? 1),
+    simd: onnxWasm?.simd ?? false,
+    dtype,
+  };
 }
 
 async function warmupEngine(engine: LoadedEngine): Promise<void> {
@@ -170,9 +189,10 @@ async function warmupEngine(engine: LoadedEngine): Promise<void> {
 async function loadSpecificModel(
   modelId: string,
   backend: 'webgpu' | 'wasm',
-  label: string
+  label: string,
+  bench?: BenchOptions
 ): Promise<LoadedEngine> {
-  configureOnnxWasmCdn();
+  configureOnnxWasmCdn(bench);
 
   const progress_callback = makeProgressTracker(label);
 
@@ -180,22 +200,21 @@ async function loadSpecificModel(
     progress_callback,
   });
 
+  const chosenDtype =
+    backend === 'webgpu' ? 'fp16' : bench?.dtype || 'q8';
+
   const modelOptions: Record<string, unknown> = {
     progress_callback,
     device: backend,
+    dtype: chosenDtype,
   };
-
-  if (backend === 'webgpu') {
-    modelOptions.dtype = 'fp16';
-  } else {
-    modelOptions.dtype = 'q8';
-  }
 
   const model = await AutoModel.from_pretrained(modelId, modelOptions);
   const engine: LoadedEngine = {
     modelId,
     modelName: label,
     backend,
+    dtype: chosenDtype,
     model,
     processor,
   };
@@ -212,7 +231,7 @@ async function loadSpecificModel(
   return engine;
 }
 
-async function getEngine(): Promise<LoadedEngine> {
+async function getEngine(bench?: BenchOptions): Promise<LoadedEngine> {
   if (cachedEngine) return cachedEngine;
   if (loadPromise) return loadPromise;
 
@@ -228,9 +247,14 @@ async function getEngine(): Promise<LoadedEngine> {
           modelName: 'BiRefNet Lite',
           stage: 'loading',
         });
-        const engine = await loadSpecificModel(BIREFNET_MODEL, 'webgpu', 'BiRefNet Lite');
+        const engine = await loadSpecificModel(BIREFNET_MODEL, 'webgpu', 'BiRefNet Lite', bench);
         cachedEngine = engine;
-        post({ type: 'ready', modelName: engine.modelName, backend: engine.backend });
+        post({
+          type: 'ready',
+          modelName: engine.modelName,
+          backend: engine.backend,
+          diagnostics: readDiagnostics(engine.dtype),
+        });
         return engine;
       } catch (webgpuErr) {
         console.warn('BiRefNet_lite WebGPU failed, falling back to ORMBG WASM:', webgpuErr);
@@ -244,9 +268,14 @@ async function getEngine(): Promise<LoadedEngine> {
       }
     }
 
-    const engine = await loadSpecificModel(ORMBG_MODEL, 'wasm', 'ORMBG');
+    const engine = await loadSpecificModel(ORMBG_MODEL, 'wasm', 'ORMBG', bench);
     cachedEngine = engine;
-    post({ type: 'ready', modelName: engine.modelName, backend: engine.backend });
+    post({
+      type: 'ready',
+      modelName: engine.modelName,
+      backend: engine.backend,
+      diagnostics: readDiagnostics(engine.dtype),
+    });
     return engine;
   })().catch((err) => {
     loadPromise = null;
@@ -317,8 +346,10 @@ async function runInferenceWithEngine(
   width: number,
   height: number
 ) {
+  const t0 = performance.now();
   const inputImage = new RawImage(rgba, width, height, 4);
   const rgbImage = inputImage.rgb();
+  const tRgb = performance.now();
 
   post({
     type: 'progress',
@@ -332,11 +363,13 @@ async function runInferenceWithEngine(
     image: RawImage
   ) => Promise<Record<string, unknown>>;
   const { pixel_values } = await processorFn(rgbImage);
+  const tProc = performance.now();
 
   const modelFn = engine.model as unknown as (
     inputs: Record<string, unknown>
   ) => Promise<Record<string, { data: unknown; dims: readonly number[] }>>;
   const output = await modelFn({ pixel_values });
+  const tModel = performance.now();
 
   const outputTensor =
     output.output ??
@@ -356,13 +389,16 @@ async function runInferenceWithEngine(
     stage: 'matting',
   });
 
+  const tExtractStart = performance.now();
   const { mask: rawMask, width: maskW, height: maskH } = extractAlphaMaskFromOutput(
     outputTensor.data,
     outputTensor.dims
   );
+  const tExtractEnd = performance.now();
 
-  // Resize mask to small preview size (<=640px) for instant preview matting
+  // Resize mask to small preview size for instant preview matting
   const previewMask = resizeMaskBilinear(rawMask, maskW, maskH, width, height);
+  const tResizeEnd = performance.now();
 
   const previewRgba = applyAlphaMattingAndDecontaminate(rgba, previewMask, width, height, {
     lowThreshold: 14,
@@ -370,6 +406,9 @@ async function runInferenceWithEngine(
     featherPasses: 1,
     decontaminateStrength: 0.85,
   });
+  const tMatEnd = performance.now();
+
+  const diag = readDiagnostics(engine.dtype);
 
   return {
     previewRgbaBuffer: previewRgba.buffer.slice(
@@ -386,6 +425,23 @@ async function runInferenceWithEngine(
     maskHeight: maskH,
     modelUsed: engine.modelName,
     backend: engine.backend,
+    profile: {
+      rawToRgbMs: Math.round(tRgb - t0),
+      processorMs: Math.round(tProc - tRgb),
+      modelMs: Math.round(tModel - tProc),
+      extractMaskMs: Math.round(tExtractEnd - tExtractStart),
+      resizeMaskMs: Math.round(tResizeEnd - tExtractEnd),
+      mattingMs: Math.round(tMatEnd - tResizeEnd),
+      workerTotalMs: Math.round(tMatEnd - t0),
+      inputWidth: width,
+      inputHeight: height,
+      maskWidth: maskW,
+      maskHeight: maskH,
+      numThreads: diag.numThreads,
+      simd: diag.simd,
+      crossOriginIsolated: diag.crossOriginIsolated,
+      dtype: engine.dtype,
+    },
   };
 }
 
@@ -395,7 +451,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   if (data.type === 'preload') {
     try {
-      await getEngine();
+      await getEngine(data.bench);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       post({
@@ -415,7 +471,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   try {
     const wasReady = Boolean(cachedEngine);
-    let engine = await getEngine();
+    let engine = await getEngine(data.bench);
     // If model finished preloading while queued, measure inference/matting cleanly
     if (!wasReady) {
       startTime = performance.now();
@@ -443,9 +499,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         });
         cachedEngine = null;
         loadPromise = null;
-        engine = await loadSpecificModel(ORMBG_MODEL, 'wasm', 'ORMBG');
+        engine = await loadSpecificModel(ORMBG_MODEL, 'wasm', 'ORMBG', data.bench);
         cachedEngine = engine;
-        post({ type: 'ready', modelName: engine.modelName, backend: engine.backend });
+        post({
+          type: 'ready',
+          modelName: engine.modelName,
+          backend: engine.backend,
+          diagnostics: readDiagnostics(engine.dtype),
+        });
         const fallbackStart = performance.now();
         const fallbackResult = await runInferenceWithEngine(
           engine,
