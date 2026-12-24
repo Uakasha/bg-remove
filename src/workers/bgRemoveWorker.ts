@@ -12,8 +12,9 @@ import {
 import { isMobileOrSlowDevice } from '../utils/deviceDetection';
 import type { BgRemoveWorkerResponse, QualityMode } from '../types/studio';
 
-const BIREFNET_MODEL = 'onnx-community/BiRefNet_lite-ONNX';
+const MODNET_MODEL = 'Xenova/modnet';
 const ORMBG_MODEL = 'onnx-community/ormbg-ONNX';
+const BIREFNET_MODEL = 'onnx-community/BiRefNet_lite-ONNX';
 const MAX_LOADING_PROGRESS = 90;
 
 type BenchOptions = {
@@ -23,7 +24,7 @@ type BenchOptions = {
 };
 
 type WorkerRequest =
-  | { type: 'preload'; forceOrmbg?: boolean; bench?: BenchOptions }
+  | { type: 'preload'; forceModel?: 'modnet' | 'ormbg'; forceOrmbg?: boolean; bench?: BenchOptions }
   | {
       type: 'remove-bg';
       rgbaBuffer: ArrayBuffer;
@@ -33,6 +34,7 @@ type WorkerRequest =
       fullWidth?: number;
       fullHeight?: number;
       qualityMode?: QualityMode;
+      forceModel?: 'modnet' | 'ormbg';
       forceOrmbg?: boolean;
       bench?: BenchOptions;
     };
@@ -203,16 +205,11 @@ function configureWorkerEnv(bench?: BenchOptions) {
   if (!onnxEnv?.wasm) return;
 
   const prefix = `${origin}/ort/`;
-  const ua = typeof self.navigator !== 'undefined' ? self.navigator.userAgent : '';
-  const isSafariBelow26 =
-    /Safari\//.test(ua) &&
-    !/Chrome\/|Chromium\/|Edg\//.test(ua) &&
-    Number((ua.match(/Version\/(\d+)/) || [])[1] || 99) < 26;
-  const suffix = isSafariBelow26 && !('gpu' in self.navigator) ? '' : '.asyncify';
 
+  // Force smaller non-asyncify wasm (~14MB vs ~26MB asyncify)
   onnxEnv.wasm.wasmPaths = {
-    mjs: `${prefix}ort-wasm-simd-threaded${suffix}.mjs`,
-    wasm: `${prefix}ort-wasm-simd-threaded${suffix}.wasm`,
+    mjs: `${prefix}ort-wasm-simd-threaded.mjs`,
+    wasm: `${prefix}ort-wasm-simd-threaded.wasm`,
   };
   onnxEnv.wasm.simd = bench?.simd ?? true;
   const cores =
@@ -241,11 +238,17 @@ async function warmupEngine(engine: LoadedEngine): Promise<void> {
   const processorFn = engine.processor as unknown as (
     image: RawImage
   ) => Promise<Record<string, unknown>>;
-  const { pixel_values } = await processorFn(tinyImg);
+  const procOutputs = await processorFn(tinyImg);
+  const pixelValues = procOutputs.pixel_values || procOutputs.input;
+  const modelInputs: Record<string, unknown> = {
+    ...procOutputs,
+    pixel_values: pixelValues,
+    input: pixelValues,
+  };
   const modelFn = engine.model as unknown as (
     inputs: Record<string, unknown>
   ) => Promise<Record<string, unknown>>;
-  await modelFn({ pixel_values });
+  await modelFn(modelInputs);
 }
 
 async function loadSpecificModel(
@@ -305,12 +308,35 @@ async function loadSpecificModel(
 
 async function getEngine(
   bench?: BenchOptions,
-  forceOrmbg = false
+  forceModelOverride?: 'modnet' | 'ormbg'
 ): Promise<LoadedEngine> {
-  const mustUseOrmbg = Boolean(forceOrmbg) || isMobileOrSlowDevice();
+  const isMobile = isMobileOrSlowDevice();
+
+  let targetModelId = isMobile ? MODNET_MODEL : ORMBG_MODEL;
+  let targetBackend: 'webgpu' | 'wasm' = 'wasm';
+  let targetLabel = isMobile ? 'MODNet (Mobile)' : 'ORMBG';
+
+  if (!isMobile) {
+    const hasWebGPU = await detectWebGPU(1500);
+    if (hasWebGPU) {
+      targetModelId = BIREFNET_MODEL;
+      targetBackend = 'webgpu';
+      targetLabel = 'BiRefNet Lite';
+    }
+  }
+
+  if (forceModelOverride === 'modnet') {
+    targetModelId = MODNET_MODEL;
+    targetBackend = 'wasm';
+    targetLabel = 'MODNet (Mobile)';
+  } else if (forceModelOverride === 'ormbg') {
+    targetModelId = ORMBG_MODEL;
+    targetBackend = 'wasm';
+    targetLabel = 'ORMBG';
+  }
 
   if (cachedEngine) {
-    if (!mustUseOrmbg || cachedEngine.modelId === ORMBG_MODEL) {
+    if (cachedEngine.modelId === targetModelId) {
       return cachedEngine;
     }
     cachedEngine = null;
@@ -318,60 +344,66 @@ async function getEngine(
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
-    const hasWebGPU = mustUseOrmbg ? false : await detectWebGPU(1500);
+    // Attempt 1: primary model
+    try {
+      post({
+        type: 'progress',
+        progress: 2,
+        statusText: `${targetLabel} tayyar ho raha hai...`,
+        modelName: targetLabel,
+        stage: 'loading',
+      });
+      const engine = await loadSpecificModel(
+        targetModelId,
+        targetBackend,
+        targetLabel,
+        bench
+      );
+      cachedEngine = engine;
+      post({
+        type: 'ready',
+        modelName: engine.modelName,
+        backend: engine.backend,
+        diagnostics: readDiagnostics(engine.dtype),
+      });
+      return engine;
+    } catch (primaryErr) {
+      console.warn(`Primary model ${targetLabel} failed, initiating fallback:`, primaryErr);
 
-    if (hasWebGPU && !mustUseOrmbg) {
+      // Attempt 2: fallback model
+      const fallbackModelId =
+        targetModelId === MODNET_MODEL ? ORMBG_MODEL : MODNET_MODEL;
+      const fallbackLabel =
+        fallbackModelId === MODNET_MODEL ? 'MODNet (Mobile)' : 'ORMBG';
+
+      post({
+        type: 'progress',
+        progress: 5,
+        statusText: `${fallbackLabel} par switch ho rahe hain...`,
+        modelName: fallbackLabel,
+        stage: 'loading',
+      });
+
       try {
-        post({
-          type: 'progress',
-          progress: 2,
-          statusText: 'BiRefNet Lite load ho raha hai...',
-          modelName: 'BiRefNet Lite',
-          stage: 'loading',
-        });
-        const engine = await loadSpecificModel(
-          BIREFNET_MODEL,
-          'webgpu',
-          'BiRefNet Lite',
+        const fallbackEngine = await loadSpecificModel(
+          fallbackModelId,
+          'wasm',
+          fallbackLabel,
           bench
         );
-        cachedEngine = engine;
+        cachedEngine = fallbackEngine;
         post({
           type: 'ready',
-          modelName: engine.modelName,
-          backend: engine.backend,
-          diagnostics: readDiagnostics(engine.dtype),
+          modelName: fallbackEngine.modelName,
+          backend: fallbackEngine.backend,
+          diagnostics: readDiagnostics(fallbackEngine.dtype),
         });
-        return engine;
-      } catch (webgpuErr) {
-        console.warn(
-          'BiRefNet_lite WebGPU failed, falling back to ORMBG WASM:',
-          webgpuErr
-        );
-        post({
-          type: 'progress',
-          progress: 4,
-          statusText: 'Tez model par switch ho raha hai…',
-          modelName: 'ORMBG',
-          stage: 'loading',
-        });
+        return fallbackEngine;
+      } catch (fallbackErr) {
+        console.error('All background removal models failed to load:', fallbackErr);
+        throw fallbackErr;
       }
     }
-
-    const engine = await loadSpecificModel(
-      ORMBG_MODEL,
-      'wasm',
-      'ORMBG',
-      bench
-    );
-    cachedEngine = engine;
-    post({
-      type: 'ready',
-      modelName: engine.modelName,
-      backend: engine.backend,
-      diagnostics: readDiagnostics(engine.dtype),
-    });
-    return engine;
   })().catch((err) => {
     loadPromise = null;
     throw err;
@@ -381,14 +413,14 @@ async function getEngine(
 }
 
 /**
- * Extracts a normalized 0-255 single-channel alpha mask from BiRefNet or ORMBG output tensors.
+ * Extracts a normalized 0-255 single-channel alpha mask from MODNet, ORMBG, or BiRefNet output tensors.
  */
 function extractAlphaMaskFromOutput(
   tensorData: Float32Array | Uint8Array | Uint8ClampedArray | Int32Array | unknown,
   dims: readonly number[]
 ): { mask: Uint8ClampedArray; width: number; height: number } {
-  const height = dims[dims.length - 2] ?? 1024;
-  const width = dims[dims.length - 1] ?? 1024;
+  const height = dims[dims.length - 2] ?? 512;
+  const width = dims[dims.length - 1] ?? 512;
   const count = width * height;
   const arr = tensorData as ArrayLike<number>;
 
@@ -461,13 +493,21 @@ async function runInferenceWithEngine(
   const processorFn = engine.processor as unknown as (
     image: RawImage
   ) => Promise<Record<string, unknown>>;
-  const { pixel_values } = await processorFn(rgbImage);
+  const procOutputs = await processorFn(rgbImage);
   const tProc = performance.now();
 
   const modelFn = engine.model as unknown as (
     inputs: Record<string, unknown>
   ) => Promise<Record<string, { data: unknown; dims: readonly number[] }>>;
-  const output = await modelFn({ pixel_values });
+
+  const pixelValues = procOutputs.pixel_values || procOutputs.input;
+  const modelInputs: Record<string, unknown> = {
+    ...procOutputs,
+    pixel_values: pixelValues,
+    input: pixelValues,
+  };
+
+  const output = await modelFn(modelInputs);
   const tModel = performance.now();
 
   const outputTensor =
@@ -483,7 +523,7 @@ async function runInferenceWithEngine(
   post({
     type: 'progress',
     progress: 86,
-    statusText: 'Full-HD edges aur green spill saaf ho raha hai...',
+    statusText: 'Edges aur despill saaf ho raha hai...',
     modelName: engine.modelName,
     stage: 'matting',
   });
@@ -563,7 +603,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   if (data.type === 'preload') {
     try {
-      await getEngine(data.bench, data.forceOrmbg);
+      await getEngine(data.bench, data.forceModel);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       post({
@@ -590,7 +630,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   try {
     const wasReady = Boolean(cachedEngine);
-    let engine = await getEngine(data.bench, data.forceOrmbg);
+    let engine = await getEngine(data.bench, data.forceModel);
     if (!wasReady) {
       startTime = performance.now();
     }
@@ -615,52 +655,43 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         [result.rgbaBuffer]
       );
     } catch (inferErr) {
-      if (engine.modelId === BIREFNET_MODEL) {
-        console.warn('BiRefNet inference failed, retrying with ORMBG:', inferErr);
-        post({
-          type: 'progress',
-          progress: 10,
-          statusText: 'Tez model par switch ho raha hai…',
-          modelName: 'ORMBG',
-          stage: 'loading',
-        });
-        cachedEngine = null;
-        loadPromise = null;
-        engine = await loadSpecificModel(
-          ORMBG_MODEL,
-          'wasm',
-          'ORMBG',
-          data.bench
-        );
-        cachedEngine = engine;
-        post({
-          type: 'ready',
-          modelName: engine.modelName,
-          backend: engine.backend,
-          diagnostics: readDiagnostics(engine.dtype),
-        });
-        const fallbackStart = performance.now();
-        const fallbackResult = await runInferenceWithEngine(
-          engine,
-          rgba,
-          data.width,
-          data.height,
-          fullRgba,
-          fullWidth,
-          fullHeight,
-          qualityMode
-        );
-        post(
-          {
-            type: 'result',
-            ...fallbackResult,
-            elapsedMs: Math.round(performance.now() - fallbackStart),
-          },
-          [fallbackResult.rgbaBuffer]
-        );
-      } else {
-        throw inferErr;
-      }
+      console.warn(`Inference failed on ${engine.modelName}, retrying with fallback model:`, inferErr);
+      const fallbackTarget =
+        engine.modelId === MODNET_MODEL ? 'ormbg' : 'modnet';
+      const fallbackLabel =
+        fallbackTarget === 'modnet' ? 'MODNet (Mobile)' : 'ORMBG';
+
+      post({
+        type: 'progress',
+        progress: 15,
+        statusText: `${fallbackLabel} par switch ho kar dobara try kar rahe hain...`,
+        modelName: fallbackLabel,
+        stage: 'loading',
+      });
+
+      cachedEngine = null;
+      loadPromise = null;
+      engine = await getEngine(data.bench, fallbackTarget);
+
+      const fallbackStart = performance.now();
+      const fallbackResult = await runInferenceWithEngine(
+        engine,
+        rgba,
+        data.width,
+        data.height,
+        fullRgba,
+        fullWidth,
+        fullHeight,
+        qualityMode
+      );
+      post(
+        {
+          type: 'result',
+          ...fallbackResult,
+          elapsedMs: Math.round(performance.now() - fallbackStart),
+        },
+        [fallbackResult.rgbaBuffer]
+      );
     }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);

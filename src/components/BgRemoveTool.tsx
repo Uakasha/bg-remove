@@ -1070,7 +1070,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               </span>
               <span data-testid="bg-timing">
                 {modelUsed}
-                {backendUsed ? ` (${backendUsed.toUpperCase()})` : ''} · {(elapsedMs / 1000).toFixed(1)}s
+                {backendUsed === 'webgpu' ? ' (WEBGPU)' : ''} · {(elapsedMs / 1000).toFixed(1)}s
               </span>
             </div>
           </div>
