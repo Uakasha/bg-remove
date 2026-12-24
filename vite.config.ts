@@ -178,6 +178,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
           globIgnores: ['**/*.wasm', '**/*ort-wasm*'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
+          navigateFallback: '/index.html',
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/assets\//,

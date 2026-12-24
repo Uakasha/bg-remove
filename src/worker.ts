@@ -204,6 +204,17 @@ export default {
     }
 
     // 5. Fallback to Cloudflare Workers static assets binding (dist/ SPA)
-    return env.ASSETS.fetch(request);
+    const assetResponse = await env.ASSETS.fetch(request);
+    if (
+      assetResponse.status === 404 &&
+      (request.method === 'GET' || request.method === 'HEAD') &&
+      !url.pathname.includes('.') &&
+      !url.pathname.startsWith('/api/') &&
+      !url.pathname.startsWith('/hf/') &&
+      !url.pathname.startsWith('/ort/')
+    ) {
+      return env.ASSETS.fetch(new Request(new URL('/index.html', url.origin), request));
+    }
+    return assetResponse;
   },
 };
