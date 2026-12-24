@@ -39,7 +39,7 @@ type ProcessStatus = 'idle' | 'processing' | 'done' | 'error';
 type PreloadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 const MAX_LOADING_PROGRESS = 90;
-const NO_PROGRESS_WATCHDOG_MS = 10_000;
+const NO_PROGRESS_WATCHDOG_MS = 20_000;
 const MAX_AUTO_LOAD_RETRIES = 2;
 const SWITCHING_STATUS_TEXT = 'Network slow hai — dobara koshish ho rahi hai…';
 
@@ -152,6 +152,10 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const extractSmallMsRef = useRef<number>(0);
   const skipNextBgEffectRef = useRef<boolean>(false);
 
+  const inCriticalPhaseRef = useRef<boolean>(false);
+  const forceModelRef = useRef<'modnet' | 'ormbg' | null>(
+    isMobileOrSlowDevice() ? 'modnet' : null
+  );
   const workerRetryAttemptedRef = useRef<boolean>(false);
   const isRecoveringRef = useRef<boolean>(false);
   const forceOrmbgRef = useRef<boolean>(isMobileOrSlowDevice());
@@ -208,7 +212,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     []
   );
 
-  const triggerWatchdogOrmbgFallback = useCallback(
+  const triggerWatchdogFallback = useCallback(
     async (reason: string) => {
       if (isRecoveringRef.current || preloadStatusRef.current === 'ready') return;
       isRecoveringRef.current = true;
@@ -217,6 +221,9 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       try {
         workerRef.current?.terminate();
         workerRef.current = null;
+        inCriticalPhaseRef.current = false;
+        // On watchdog fire: force MODNet (fast, 6.6MB model)
+        forceModelRef.current = 'modnet';
         forceOrmbgRef.current = true;
 
         const isOffline =
@@ -228,12 +235,16 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           lastObservedLoadProgressRef.current = -1;
           setPreloadStatus('loading');
           setPreloadProgress(0);
-          setPreloadStatusText(SWITCHING_STATUS_TEXT);
+          const switchingMsg =
+            autoRetryCountRef.current === 1
+              ? 'Tez model (MODNet) par switch ho raha hai…'
+              : 'AI dobara connect ho raha hai…';
+          setPreloadStatusText(switchingMsg);
           setPreloadDetail(null);
 
           if (statusRef.current === 'processing') {
             setProgress(0);
-            setStatusText(SWITCHING_STATUS_TEXT);
+            setStatusText(switchingMsg);
           }
 
           if (autoRetryCountRef.current >= 2) {
@@ -262,7 +273,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           setErrorMsg(
             isOffline
               ? 'Internet band lag raha hai. Connection on karke "Dobara Koshish Karein" dabayein.'
-              : 'Model file download nahi ho saki. "Dobara Koshish Karein" dabayein.'
+              : 'Model load nahi ho saka. "Dobara Koshish Karein" dabayein.'
           );
           setErrorDetail(reason);
         } else {
@@ -285,13 +296,19 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     if (preloadStatusRef.current === 'ready') return;
 
     noProgressWatchdogRef.current = setTimeout(() => {
-      if (preloadStatusRef.current !== 'ready') {
-        void triggerWatchdogOrmbgFallback(
-          `Model load had no progress for ${Math.round(NO_PROGRESS_WATCHDOG_MS / 1000)}s`
-        );
+      if (preloadStatusRef.current === 'ready') return;
+
+      // Never terminate during session creation / warmup phase
+      if (inCriticalPhaseRef.current) {
+        scheduleNoProgressWatchdog();
+        return;
       }
+
+      void triggerWatchdogFallback(
+        `Model load had no progress for ${Math.round(NO_PROGRESS_WATCHDOG_MS / 1000)}s`
+      );
     }, NO_PROGRESS_WATCHDOG_MS);
-  }, [triggerWatchdogOrmbgFallback]);
+  }, [triggerWatchdogFallback]);
 
   const armLoadWatchdogs = useCallback(() => {
     clearPreloadWatchdog();
@@ -369,10 +386,22 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
         if (msg.type === 'progress') {
           if (msg.stage === 'loading') {
+            if (
+              msg.phase === 'session_create' ||
+              msg.phase === 'warmup' ||
+              msg.progress >= 70
+            ) {
+              inCriticalPhaseRef.current = true;
+            } else {
+              inCriticalPhaseRef.current = false;
+            }
+
+            // Always reset watchdog on any progress or heartbeat message from the worker
+            scheduleNoProgressWatchdog();
+
             const capped = Math.min(MAX_LOADING_PROGRESS, Math.max(0, msg.progress));
             if (capped > lastObservedLoadProgressRef.current) {
               lastObservedLoadProgressRef.current = capped;
-              scheduleNoProgressWatchdog();
             }
             setPreloadStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
             setPreloadProgress((prev) => Math.max(prev, capped));
@@ -385,6 +414,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               );
             }
           } else {
+            inCriticalPhaseRef.current = false;
             clearPreloadWatchdog();
             if (statusRef.current === 'processing') {
               setProgress((prev) => Math.max(prev, msg.progress));
@@ -392,6 +422,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             }
           }
         } else if (msg.type === 'ready') {
+          inCriticalPhaseRef.current = false;
           clearPreloadWatchdog();
           workerRetryAttemptedRef.current = false;
           autoRetryCountRef.current = 0;
@@ -410,6 +441,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             (window as unknown as Record<string, unknown>).__BG_DIAG__ = msg.diagnostics;
           }
         } else if (msg.type === 'result') {
+          inCriticalPhaseRef.current = false;
           clearPreloadWatchdog();
           workerRetryAttemptedRef.current = false;
           autoRetryCountRef.current = 0;
@@ -461,11 +493,12 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           setElapsedMs(Math.max(100, measuredMs));
           setStatus('done');
         } else if (msg.type === 'error') {
+          inCriticalPhaseRef.current = false;
           clearPreloadWatchdog();
           const isOffline =
             typeof navigator !== 'undefined' && navigator.onLine === false;
           if (!isOffline && autoRetryCountRef.current < MAX_AUTO_LOAD_RETRIES) {
-            void triggerWatchdogOrmbgFallback(msg.detail ?? msg.message);
+            void triggerWatchdogFallback(msg.detail ?? msg.message);
             return;
           }
           if (msg.isPreload && statusRef.current !== 'processing') {
@@ -489,14 +522,14 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         void recoverFromWorkerFailure(evt.message || 'Worker script load error');
       };
     },
-    [clearPreloadWatchdog, recoverFromWorkerFailure, scheduleNoProgressWatchdog, updateLivePreview]
+    [clearPreloadWatchdog, recoverFromWorkerFailure, scheduleNoProgressWatchdog, triggerWatchdogFallback, updateLivePreview]
   );
 
   const ensureWorker = useCallback(
     (cacheBust = false) => {
       if (!workerRef.current) {
         const url = cacheBust
-          ? `${bgRemoveWorkerUrl}${bgRemoveWorkerUrl.includes('?') ? '&' : '?'}v=${Date.now()}`
+            ? `${bgRemoveWorkerUrl}${bgRemoveWorkerUrl.includes('?') ? '&' : '?'}v=${Date.now()}`
           : bgRemoveWorkerUrl;
         const w = new Worker(url, { type: 'module' });
         attachWorkerHandlers(w);
@@ -515,6 +548,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         workerRetryAttemptedRef.current = false;
         watchdogFallbackUsedRef.current = false;
         autoRetryCountRef.current = 0;
+        inCriticalPhaseRef.current = false;
       }
       if (preloadStatusRef.current === 'ready' && !forceResetWorker && !cacheBust) return;
 
@@ -545,6 +579,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         const worker = ensureWorker(cacheBust);
         worker.postMessage({
           type: 'preload',
+          forceModel: forceModelRef.current ?? undefined,
           forceOrmbg: mustForceOrmbg,
           bench: { dtype, numThreads, simd },
         });
@@ -705,6 +740,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             fullWidth: fullImgData.width,
             fullHeight: fullImgData.height,
             qualityMode: mode,
+            forceModel: forceModelRef.current ?? undefined,
             forceOrmbg: mustForceOrmbg,
             bench: { dtype, numThreads, simd },
           },
@@ -761,10 +797,19 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           objectUrl,
         };
         setImageMeta(meta);
+
+        const wasPreloadError = preloadStatusRef.current === 'error';
+        if (wasPreloadError) {
+          forceModelRef.current = 'modnet';
+          autoRetryCountRef.current = 0;
+          workerRetryAttemptedRef.current = false;
+          inCriticalPhaseRef.current = false;
+        }
+
         dispatchRemovalToWorker(
           img,
-          preloadStatusRef.current === 'error',
-          preloadStatusRef.current === 'error',
+          wasPreloadError,
+          wasPreloadError,
           qualityModeRef.current
         );
       } catch {
@@ -877,7 +922,12 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         <button
           type="button"
           data-testid="ai-status-pill"
-          onClick={() => startPreload(true, true)}
+          onClick={() => {
+            forceModelRef.current = 'modnet';
+            autoRetryCountRef.current = 0;
+            inCriticalPhaseRef.current = false;
+            startPreload(true, true);
+          }}
           title={preloadDetail ?? undefined}
           className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm font-semibold hover:bg-rose-100/70 transition-colors cursor-pointer"
         >
@@ -1027,6 +1077,9 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                   onClick={() => {
                     if (sourceImgRef.current) {
                       photoSelectedAtRef.current = performance.now();
+                      forceModelRef.current = 'modnet';
+                      autoRetryCountRef.current = 0;
+                      inCriticalPhaseRef.current = false;
                       dispatchRemovalToWorker(sourceImgRef.current, true, true);
                     }
                   }}

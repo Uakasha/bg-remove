@@ -29,6 +29,8 @@ export interface WorkerProgressMessage {
   statusText: string;
   modelName?: string;
   stage: 'loading' | 'inferring' | 'matting';
+  phase?: 'download' | 'cache_read' | 'session_create' | 'warmup';
+  isHeartbeat?: boolean;
 }
 
 export interface WorkerReadyMessage {

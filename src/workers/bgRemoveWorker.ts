@@ -97,68 +97,77 @@ async function detectWebGPU(timeoutMs = 1500): Promise<boolean> {
   }
 }
 
-function makeProgressTracker(modelLabel: string) {
-  const fileProgress = new Map<string, { loaded: number; total: number }>();
-  let maxPct = 2;
+class LoadHeartbeat {
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private currentStage: 'download' | 'cache_read' | 'session_create' | 'warmup' = 'cache_read';
+  private currentLabel: string;
+  private currentProgress: number = 5;
 
-  const emit = (pct: number, statusText: string) => {
-    const clamped = Math.min(MAX_LOADING_PROGRESS, Math.max(2, Math.round(pct)));
-    maxPct = Math.max(maxPct, clamped);
+  constructor(label: string) {
+    this.currentLabel = label;
+  }
+
+  setPhase(
+    stage: 'download' | 'cache_read' | 'session_create' | 'warmup',
+    progress?: number
+  ) {
+    this.currentStage = stage;
+    if (progress !== undefined) {
+      this.currentProgress = Math.max(this.currentProgress, progress);
+    }
+    this.send(false);
+  }
+
+  setProgress(pct: number) {
+    this.currentProgress = Math.max(
+      this.currentProgress,
+      Math.min(MAX_LOADING_PROGRESS, pct)
+    );
+  }
+
+  start() {
+    this.stop();
+    this.send(false);
+    this.timer = setInterval(() => {
+      this.send(true);
+    }, 2000);
+  }
+
+  stop() {
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private send(isHeartbeat: boolean) {
+    let statusText: string;
+    switch (this.currentStage) {
+      case 'cache_read':
+        statusText = `${this.currentLabel} cache se load ho raha hai...`;
+        break;
+      case 'session_create':
+        statusText = `${this.currentLabel} AI session tayyar ho raha hai...`;
+        break;
+      case 'warmup':
+        statusText = `${this.currentLabel} warm up ho raha hai...`;
+        break;
+      case 'download':
+      default:
+        statusText = `${this.currentLabel} load ho raha hai...`;
+        break;
+    }
+
     post({
       type: 'progress',
-      progress: maxPct,
+      progress: this.currentProgress,
       statusText,
-      modelName: modelLabel,
+      modelName: this.currentLabel,
       stage: 'loading',
+      phase: this.currentStage,
+      isHeartbeat,
     });
-  };
-
-  return (info: Record<string, unknown>) => {
-    const status = String(info.status ?? '');
-    const file = String(info.file ?? 'model');
-
-    if (status === 'progress' || status === 'download' || status === 'done') {
-      const loaded = Number(info.loaded ?? 0);
-      const total = Number(info.total ?? 0);
-
-      if (status === 'done') {
-        const existing = fileProgress.get(file);
-        if (existing && existing.total > 0) {
-          fileProgress.set(file, { loaded: existing.total, total: existing.total });
-        } else if (total > 0) {
-          fileProgress.set(file, { loaded: total, total });
-        }
-      } else if (total > 0) {
-        fileProgress.set(file, { loaded: Math.min(loaded, total), total });
-      }
-
-      let sumLoaded = 0;
-      let sumTotal = 0;
-      for (const entry of fileProgress.values()) {
-        sumLoaded += entry.loaded;
-        sumTotal += entry.total;
-      }
-
-      let pct: number;
-      if (sumTotal >= 100_000) {
-        // Real ONNX weight bytes: map 0..100% of bytes strictly into 5%..90%
-        const byteRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
-        pct = 5 + byteRatio * 85;
-      } else if (sumTotal > 0) {
-        const metaRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
-        pct = 2 + metaRatio * 3;
-      } else {
-        const fallbackRaw = Math.min(100, Math.max(0, Number(info.progress ?? 0)));
-        pct = 2 + fallbackRaw * 0.08;
-      }
-
-      emit(pct, `${modelLabel} load ho raha hai...`);
-    } else if (status === 'initiate') {
-      emit(2, `${modelLabel} tayyar ho raha hai...`);
-    } else if (status === 'ready') {
-      emit(Math.max(maxPct, MAX_LOADING_PROGRESS), `${modelLabel} warm up ho raha hai...`);
-    }
-  };
+  }
 }
 
 function configureWorkerEnv(bench?: BenchOptions) {
@@ -259,51 +268,103 @@ async function loadSpecificModel(
 ): Promise<LoadedEngine> {
   configureWorkerEnv(bench);
 
-  const progress_callback = makeProgressTracker(label);
+  const heartbeat = new LoadHeartbeat(label);
+  heartbeat.setPhase('cache_read', 8);
+  heartbeat.start();
 
-  const processor = await retryWithBackoff(
-    () =>
-      AutoProcessor.from_pretrained(modelId, {
-        progress_callback,
-      }),
-    3,
-    350
-  );
+  const fileProgress = new Map<string, { loaded: number; total: number }>();
 
-  const chosenDtype =
-    backend === 'webgpu' ? 'fp16' : bench?.dtype || 'q8';
+  const progress_callback = (info: Record<string, unknown>) => {
+    const status = String(info.status ?? '');
+    const file = String(info.file ?? 'model');
 
-  const modelOptions: Record<string, unknown> = {
-    progress_callback,
-    device: backend,
-    dtype: chosenDtype,
+    if (status === 'progress' || status === 'download' || status === 'done') {
+      heartbeat.setPhase('download');
+      const loaded = Number(info.loaded ?? 0);
+      const total = Number(info.total ?? 0);
+
+      if (status === 'done') {
+        const existing = fileProgress.get(file);
+        if (existing && existing.total > 0) {
+          fileProgress.set(file, { loaded: existing.total, total: existing.total });
+        } else if (total > 0) {
+          fileProgress.set(file, { loaded: total, total });
+        }
+      } else if (total > 0) {
+        fileProgress.set(file, { loaded: Math.min(loaded, total), total });
+      }
+
+      let sumLoaded = 0;
+      let sumTotal = 0;
+      for (const entry of fileProgress.values()) {
+        sumLoaded += entry.loaded;
+        sumTotal += entry.total;
+      }
+
+      let pct = 10;
+      if (sumTotal >= 100_000) {
+        const byteRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
+        pct = 10 + byteRatio * 60;
+      } else if (sumTotal > 0) {
+        const metaRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
+        pct = 5 + metaRatio * 5;
+      } else {
+        const fallbackRaw = Math.min(100, Math.max(0, Number(info.progress ?? 0)));
+        pct = 5 + fallbackRaw * 0.08;
+      }
+      heartbeat.setProgress(Math.round(pct));
+    } else if (status === 'initiate') {
+      heartbeat.setPhase('download', 5);
+    } else if (status === 'ready') {
+      heartbeat.setPhase('session_create', 70);
+    }
   };
 
-  const model = await retryWithBackoff(
-    () => AutoModel.from_pretrained(modelId, modelOptions),
-    3,
-    450
-  );
+  try {
+    heartbeat.setPhase('cache_read', 12);
+    const processor = await retryWithBackoff(
+      () =>
+        AutoProcessor.from_pretrained(modelId, {
+          progress_callback,
+        }),
+      3,
+      350
+    );
 
-  const engine: LoadedEngine = {
-    modelId,
-    modelName: label,
-    backend,
-    dtype: chosenDtype,
-    model,
-    processor,
-  };
+    heartbeat.setPhase('session_create', 70);
+    const chosenDtype =
+      backend === 'webgpu' ? 'fp16' : bench?.dtype || 'q8';
 
-  post({
-    type: 'progress',
-    progress: MAX_LOADING_PROGRESS,
-    statusText: `${label} warm up ho raha hai...`,
-    modelName: label,
-    stage: 'loading',
-  });
+    const modelOptions: Record<string, unknown> = {
+      progress_callback,
+      device: backend,
+      dtype: chosenDtype,
+    };
 
-  await warmupEngine(engine);
-  return engine;
+    const model = await retryWithBackoff(
+      () => AutoModel.from_pretrained(modelId, modelOptions),
+      3,
+      450
+    );
+
+    const engine: LoadedEngine = {
+      modelId,
+      modelName: label,
+      backend,
+      dtype: chosenDtype,
+      model,
+      processor,
+    };
+
+    heartbeat.setPhase('warmup', 90);
+    await warmupEngine(engine);
+
+    heartbeat.stop();
+    return engine;
+  } catch (err) {
+    heartbeat.stop();
+    throw err;
+  }
 }
 
 async function getEngine(
