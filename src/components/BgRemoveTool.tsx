@@ -39,10 +39,9 @@ type ProcessStatus = 'idle' | 'processing' | 'done' | 'error';
 type PreloadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 const MAX_LOADING_PROGRESS = 90;
-const MODEL_LOAD_WATCHDOG_MS = 10_000;
-const NO_PROGRESS_WATCHDOG_MS = 6_000;
-const FALLBACK_STALL_WATCHDOG_MS = 15_000;
-const SWITCHING_STATUS_TEXT = 'Tez model par switch ho raha hai…';
+const NO_PROGRESS_WATCHDOG_MS = 10_000;
+const MAX_AUTO_LOAD_RETRIES = 2;
+const SWITCHING_STATUS_TEXT = 'Network slow hai — dobara koshish ho rahi hai…';
 
 function getBenchOverrides() {
   if (typeof window === 'undefined') return {};
@@ -155,9 +154,9 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
   const workerRetryAttemptedRef = useRef<boolean>(false);
   const isRecoveringRef = useRef<boolean>(false);
-  const forceOrmbgRef = useRef<boolean>(isMobileOrSlowDevice());
+  const forceOrmbgRef = useRef<boolean>(true);
   const watchdogFallbackUsedRef = useRef<boolean>(false);
-  const loadTotalWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoRetryCountRef = useRef<number>(0);
   const noProgressWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastObservedLoadProgressRef = useRef<number>(-1);
   const dispatchRef = useRef<
@@ -173,10 +172,6 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   >(() => {});
 
   const clearPreloadWatchdog = useCallback(() => {
-    if (loadTotalWatchdogRef.current !== null) {
-      clearTimeout(loadTotalWatchdogRef.current);
-      loadTotalWatchdogRef.current = null;
-    }
     if (noProgressWatchdogRef.current !== null) {
       clearTimeout(noProgressWatchdogRef.current);
       noProgressWatchdogRef.current = null;
@@ -224,7 +219,11 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         workerRef.current = null;
         forceOrmbgRef.current = true;
 
-        if (!watchdogFallbackUsedRef.current) {
+        const isOffline =
+          typeof navigator !== 'undefined' && navigator.onLine === false;
+
+        if (!isOffline && autoRetryCountRef.current < MAX_AUTO_LOAD_RETRIES) {
+          autoRetryCountRef.current += 1;
           watchdogFallbackUsedRef.current = true;
           lastObservedLoadProgressRef.current = -1;
           setPreloadStatus('loading');
@@ -237,7 +236,9 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             setStatusText(SWITCHING_STATUS_TEXT);
           }
 
-          await clearStaleServiceWorkerCaches(true);
+          if (autoRetryCountRef.current >= 2) {
+            await clearStaleServiceWorkerCaches(true);
+          }
 
           if (statusRef.current === 'processing' && sourceImgRef.current) {
             isRecoveringRef.current = false;
@@ -255,11 +256,13 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           return;
         }
 
-        // Fallback ORMBG itself stalled past safety window: surface retry UI
+        // Offline or repeated chunk retries exhausted: surface retry control cleanly
         if (statusRef.current === 'processing') {
           setStatus('error');
           setErrorMsg(
-            'AI model load hone mein zyada waqt lag raha hai. Internet check karke "Dobara Koshish Karein" dabayein.'
+            isOffline
+              ? 'Internet band lag raha hai. Connection on karke "Dobara Koshish Karein" dabayein.'
+              : 'Model file download nahi ho saki. "Dobara Koshish Karein" dabayein.'
           );
           setErrorDetail(reason);
         } else {
@@ -281,32 +284,20 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     }
     if (preloadStatusRef.current === 'ready') return;
 
-    const timeoutMs = watchdogFallbackUsedRef.current
-      ? FALLBACK_STALL_WATCHDOG_MS
-      : NO_PROGRESS_WATCHDOG_MS;
-
     noProgressWatchdogRef.current = setTimeout(() => {
       if (preloadStatusRef.current !== 'ready') {
         void triggerWatchdogOrmbgFallback(
-          `Model load had no progress for ${Math.round(timeoutMs / 1000)}s`
+          `Model load had no progress for ${Math.round(NO_PROGRESS_WATCHDOG_MS / 1000)}s`
         );
       }
-    }, timeoutMs);
+    }, NO_PROGRESS_WATCHDOG_MS);
   }, [triggerWatchdogOrmbgFallback]);
 
   const armLoadWatchdogs = useCallback(() => {
     clearPreloadWatchdog();
     if (preloadStatusRef.current === 'ready') return;
-
     scheduleNoProgressWatchdog();
-    if (!watchdogFallbackUsedRef.current) {
-      loadTotalWatchdogRef.current = setTimeout(() => {
-        if (preloadStatusRef.current !== 'ready') {
-          void triggerWatchdogOrmbgFallback('Model load exceeded 10s limit');
-        }
-      }, MODEL_LOAD_WATCHDOG_MS);
-    }
-  }, [clearPreloadWatchdog, scheduleNoProgressWatchdog, triggerWatchdogOrmbgFallback]);
+  }, [clearPreloadWatchdog, scheduleNoProgressWatchdog]);
 
   const recoverFromWorkerFailure = useCallback(
     async (reason: string) => {
@@ -403,6 +394,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         } else if (msg.type === 'ready') {
           clearPreloadWatchdog();
           workerRetryAttemptedRef.current = false;
+          autoRetryCountRef.current = 0;
           try {
             sessionStorage.removeItem(SW_RELOAD_RECOVERY_KEY);
           } catch {
@@ -420,6 +412,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         } else if (msg.type === 'result') {
           clearPreloadWatchdog();
           workerRetryAttemptedRef.current = false;
+          autoRetryCountRef.current = 0;
           try {
             sessionStorage.removeItem(SW_RELOAD_RECOVERY_KEY);
           } catch {
@@ -469,13 +462,23 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           setStatus('done');
         } else if (msg.type === 'error') {
           clearPreloadWatchdog();
+          const isOffline =
+            typeof navigator !== 'undefined' && navigator.onLine === false;
+          if (!isOffline && autoRetryCountRef.current < MAX_AUTO_LOAD_RETRIES) {
+            void triggerWatchdogOrmbgFallback(msg.detail ?? msg.message);
+            return;
+          }
           if (msg.isPreload && statusRef.current !== 'processing') {
             setPreloadStatus('error');
             setPreloadStatusText(null);
             setPreloadDetail(msg.detail ?? null);
           } else {
             setStatus('error');
-            setErrorMsg(msg.message);
+            setErrorMsg(
+              isOffline
+                ? 'Internet connection band lag raha hai. Online ho kar "Dobara Koshish Karein" dabayein.'
+                : msg.message
+            );
             setErrorDetail(msg.detail ?? null);
           }
         }
@@ -511,6 +514,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         workerRef.current = null;
         workerRetryAttemptedRef.current = false;
         watchdogFallbackUsedRef.current = false;
+        autoRetryCountRef.current = 0;
       }
       if (preloadStatusRef.current === 'ready' && !forceResetWorker && !cacheBust) return;
 
@@ -655,6 +659,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         if (resetWorker) {
           workerRetryAttemptedRef.current = false;
           watchdogFallbackUsedRef.current = false;
+          autoRetryCountRef.current = 0;
           setPreloadStatusText(null);
         }
 
