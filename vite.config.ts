@@ -64,6 +64,69 @@ function externalizeOrtWasmToCdn(): Plugin {
   };
 }
 
+function devModelProxyPlugin(): Plugin {
+  const handler = async (req: any, res: any, next: any) => {
+    const url = req.url || '';
+    if (url.startsWith('/hf/') || url.startsWith('/ort/')) {
+      try {
+        const isHf = url.startsWith('/hf/');
+        const targetUrl = isHf
+          ? `https://huggingface.co${url.slice(3)}`
+          : `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_WEB_VERSION}/dist${url.slice(4)}`;
+
+        const forwardHeaders: Record<string, string> = {
+          Accept: req.headers['accept'] || '*/*',
+        };
+        if (req.headers['range']) {
+          forwardHeaders['Range'] = req.headers['range'] as string;
+        }
+
+        const upstream = await fetch(targetUrl, {
+          headers: forwardHeaders,
+          redirect: 'follow',
+        });
+
+        res.statusCode = upstream.status;
+        upstream.headers.forEach((val, key) => {
+          if (key.toLowerCase() !== 'content-encoding') {
+            res.setHeader(key, val);
+          }
+        });
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', '*');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+        if (req.method === 'HEAD' || upstream.status === 204) {
+          res.end();
+          return;
+        }
+
+        const arrayBuffer = await upstream.arrayBuffer();
+        res.end(Buffer.from(arrayBuffer));
+        return;
+      } catch (err) {
+        console.error('Dev model proxy error:', err);
+        res.statusCode = 502;
+        res.end('Proxy error');
+        return;
+      }
+    }
+    next();
+  };
+
+  return {
+    name: 'dev-model-proxy',
+    configureServer(server) {
+      server.middlewares.use(handler);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(handler);
+    },
+  };
+}
+
 export default defineConfig(() => {
   const ortWasmPlugin = externalizeOrtWasmToCdn();
   return {
@@ -71,6 +134,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       ortWasmPlugin,
+      devModelProxyPlugin(),
       VitePWA({
         registerType: 'autoUpdate',
         manifestFilename: 'manifest.webmanifest',
@@ -112,12 +176,12 @@ export default defineConfig(() => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
-          globIgnores: ['**/*.wasm', '**/*ort-wasm*', 'models/**', 'ort/**'],
+          globIgnores: ['**/*.wasm', '**/*ort-wasm*'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/assets\//,
-            /^\/models\//,
+            /^\/hf\//,
             /^\/ort\//,
             /^https?:\/\/cdn\.jsdelivr\.net\//i,
             /^https?:\/\/huggingface\.co\//i,

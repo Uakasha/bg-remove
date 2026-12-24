@@ -9,18 +9,12 @@ import {
   applyAlphaMattingAndDecontaminate,
   upsampleAndRefineMaskGuided,
 } from '../utils/alphaMatting';
-import {
-  type ChunkManifest,
-  fetchAndReassembleChunks,
-  fetchWithRetry,
-} from '../utils/chunkedAssets';
+import { isMobileOrSlowDevice } from '../utils/deviceDetection';
 import type { BgRemoveWorkerResponse, QualityMode } from '../types/studio';
 
-const ORMBG_MODEL_ID = 'ormbg';
+const BIREFNET_MODEL = 'onnx-community/BiRefNet_lite-ONNX';
+const ORMBG_MODEL = 'onnx-community/ormbg-ONNX';
 const MAX_LOADING_PROGRESS = 90;
-
-const EXPECTED_MODEL_BYTES = 44_315_205;
-const EXPECTED_WASM_BYTES = 14_264_838;
 
 type BenchOptions = {
   dtype?: string;
@@ -57,208 +51,168 @@ let loadPromise: Promise<LoadedEngine> | null = null;
 
 const baseFetch = globalThis.fetch.bind(globalThis);
 let fetchPatched = false;
-let wasmBinaryCachePromise: Promise<Uint8Array> | null = null;
-
-const downloadState = {
-  modelLoaded: 0,
-  modelTotal: EXPECTED_MODEL_BYTES,
-  wasmLoaded: 0,
-  wasmTotal: EXPECTED_WASM_BYTES,
-  maxPct: 2,
-};
 
 function post(msg: BgRemoveWorkerResponse, transfer: Transferable[] = []) {
   self.postMessage(msg, transfer);
 }
 
-function emitDownloadProgress(pct: number, statusText: string) {
-  const clamped = Math.min(MAX_LOADING_PROGRESS, Math.max(2, Math.round(pct)));
-  downloadState.maxPct = Math.max(downloadState.maxPct, clamped);
-  post({
-    type: 'progress',
-    progress: downloadState.maxPct,
-    statusText,
-    modelName: 'ORMBG',
-    stage: 'loading',
-  });
-}
-
-function reportStreamBytes(
-  kind: 'model' | 'wasm',
-  loaded: number,
-  total: number
-) {
-  if (kind === 'model') {
-    downloadState.modelLoaded = Math.min(total, loaded);
-    if (total > 0) downloadState.modelTotal = total;
-  } else {
-    downloadState.wasmLoaded = Math.min(total, loaded);
-    if (total > 0) downloadState.wasmTotal = total;
+async function retryWithBackoff<T>(
+  fn: () => Promise<T>,
+  retries = 3,
+  baseDelay = 350
+): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === retries) throw err;
+      await new Promise((resolve) =>
+        setTimeout(resolve, baseDelay * Math.pow(2, attempt - 1))
+      );
+    }
   }
-
-  const combinedTotal = Math.max(
-    1,
-    downloadState.modelTotal + downloadState.wasmTotal
-  );
-  const combinedLoaded =
-    downloadState.modelLoaded + downloadState.wasmLoaded;
-  const ratio = Math.min(1, Math.max(0, combinedLoaded / combinedTotal));
-  // Real byte download maps strictly into 4%..89%, reserving 90% for compile+warmup
-  const pct = 4 + ratio * 85;
-  emitDownloadProgress(
-    pct,
-    kind === 'wasm'
-      ? 'AI runtime load ho raha hai...'
-      : 'ORMBG model load ho raha hai...'
-  );
+  throw lastErr;
 }
 
-async function fetchManifestAndAssemble(
-  manifestUrl: string,
-  partsBaseUrl: string,
-  kind: 'model' | 'wasm'
-): Promise<Uint8Array> {
-  const manifestRes = await fetchWithRetry(
-    baseFetch,
-    manifestUrl,
-    { credentials: 'same-origin' },
-    { maxAttempts: 3, baseDelayMs: 300 }
-  );
-  const manifest = (await manifestRes.json()) as ChunkManifest;
-
-  return fetchAndReassembleChunks({
-    baseUrl: partsBaseUrl,
-    manifest,
-    fetchFn: baseFetch,
-    concurrency: kind === 'model' ? 3 : 2,
-    maxAttempts: 3,
-    baseDelayMs: 350,
-    verifySha256: true,
-    onBytesProgress: (loaded, total) => reportStreamBytes(kind, loaded, total),
-  });
-}
-
-function getInputUrlString(input: RequestInfo | URL): string {
-  if (typeof input === 'string') return input;
-  if (input instanceof URL) return input.href;
-  return input.url;
-}
-
-function makeResponseFromBytes(
-  bytes: Uint8Array,
-  contentType: string
-): Response {
-  const exactBuffer = bytes.buffer.slice(
-    bytes.byteOffset,
-    bytes.byteOffset + bytes.byteLength
-  ) as ArrayBuffer;
-  return new Response(exactBuffer, {
-    status: 200,
-    statusText: 'OK',
-    headers: {
-      'Content-Type': contentType,
-      'Content-Length': String(bytes.byteLength),
-    },
-  });
-}
-
-function loadWasmBinarySelfHosted(origin: string): Promise<Uint8Array> {
-  if (!wasmBinaryCachePromise) {
-    wasmBinaryCachePromise = fetchManifestAndAssemble(
-      `${origin}/ort/ort-wasm-simd-threaded.wasm.manifest.json`,
-      `${origin}/ort/`,
-      'wasm'
-    ).catch((err) => {
-      wasmBinaryCachePromise = null;
-      throw err;
-    });
+/**
+ * Time-boxed WebGPU detection (~1.5s max) so slow/hanging GPU adapters never delay WASM startup.
+ */
+async function detectWebGPU(timeoutMs = 1500): Promise<boolean> {
+  try {
+    const nav = self.navigator as Navigator & {
+      gpu?: { requestAdapter: (opts?: Record<string, unknown>) => Promise<unknown | null> };
+    };
+    if (!nav || !nav.gpu) return false;
+    const adapter = await Promise.race([
+      nav.gpu.requestAdapter({ powerPreference: 'high-performance' }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    return Boolean(adapter);
+  } catch {
+    return false;
   }
-  return wasmBinaryCachePromise;
 }
 
 function makeProgressTracker(modelLabel: string) {
+  const fileProgress = new Map<string, { loaded: number; total: number }>();
+  let maxPct = 2;
+
+  const emit = (pct: number, statusText: string) => {
+    const clamped = Math.min(MAX_LOADING_PROGRESS, Math.max(2, Math.round(pct)));
+    maxPct = Math.max(maxPct, clamped);
+    post({
+      type: 'progress',
+      progress: maxPct,
+      statusText,
+      modelName: modelLabel,
+      stage: 'loading',
+    });
+  };
+
   return (info: Record<string, unknown>) => {
     const status = String(info.status ?? '');
-    if (status === 'initiate') {
-      emitDownloadProgress(downloadState.maxPct, `${modelLabel} tayyar ho raha hai...`);
+    const file = String(info.file ?? 'model');
+
+    if (status === 'progress' || status === 'download' || status === 'done') {
+      const loaded = Number(info.loaded ?? 0);
+      const total = Number(info.total ?? 0);
+
+      if (status === 'done') {
+        const existing = fileProgress.get(file);
+        if (existing && existing.total > 0) {
+          fileProgress.set(file, { loaded: existing.total, total: existing.total });
+        } else if (total > 0) {
+          fileProgress.set(file, { loaded: total, total });
+        }
+      } else if (total > 0) {
+        fileProgress.set(file, { loaded: Math.min(loaded, total), total });
+      }
+
+      let sumLoaded = 0;
+      let sumTotal = 0;
+      for (const entry of fileProgress.values()) {
+        sumLoaded += entry.loaded;
+        sumTotal += entry.total;
+      }
+
+      let pct: number;
+      if (sumTotal >= 100_000) {
+        // Real ONNX weight bytes: map 0..100% of bytes strictly into 5%..90%
+        const byteRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
+        pct = 5 + byteRatio * 85;
+      } else if (sumTotal > 0) {
+        const metaRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
+        pct = 2 + metaRatio * 3;
+      } else {
+        const fallbackRaw = Math.min(100, Math.max(0, Number(info.progress ?? 0)));
+        pct = 2 + fallbackRaw * 0.08;
+      }
+
+      emit(pct, `${modelLabel} load ho raha hai...`);
+    } else if (status === 'initiate') {
+      emit(2, `${modelLabel} tayyar ho raha hai...`);
     } else if (status === 'ready') {
-      emitDownloadProgress(
-        Math.max(downloadState.maxPct, MAX_LOADING_PROGRESS),
-        `${modelLabel} warm up ho raha hai...`
-      );
+      emit(Math.max(maxPct, MAX_LOADING_PROGRESS), `${modelLabel} warm up ho raha hai...`);
     }
   };
 }
 
-function configureSelfHostedEnv(bench?: BenchOptions) {
+function configureWorkerEnv(bench?: BenchOptions) {
   const origin =
     typeof self.location !== 'undefined' && self.location.origin
       ? self.location.origin
       : '';
 
-  env.allowRemoteModels = false;
-  env.allowLocalModels = true;
-  env.localModelPath = '/models/';
-  env.remoteHost = `${origin}/models/`;
+  env.allowLocalModels = false;
+  env.allowRemoteModels = true;
+  env.remoteHost = `${origin}/hf/`;
   env.useBrowserCache = true;
 
   if (!fetchPatched) {
     fetchPatched = true;
-
-    const customSameOriginFetch = async (
-      input: RequestInfo | URL,
-      init?: RequestInit
-    ): Promise<Response> => {
-      const rawUrl = getInputUrlString(input);
-      const parsed = new URL(rawUrl, origin || 'http://localhost');
-
-      if (
-        origin &&
-        parsed.protocol !== 'blob:' &&
-        parsed.protocol !== 'data:' &&
-        parsed.origin !== origin
-      ) {
-        throw new Error(`Blocked external network request: ${parsed.href}`);
-      }
-
-      if (
-        parsed.pathname.endsWith('/models/ormbg/onnx/model_quantized.onnx') ||
-        parsed.pathname.endsWith('/models/ormbg/onnx/model_q8.onnx')
-      ) {
-        const assembled = await fetchManifestAndAssemble(
-          `${origin}/models/ormbg/onnx/model_q8.onnx.manifest.json`,
-          `${origin}/models/ormbg/onnx/`,
-          'model'
+    env.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      let lastErr: unknown;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const res = await baseFetch(input, {
+            ...init,
+            referrerPolicy: 'no-referrer',
+          });
+          if (res.ok) return res;
+          if (
+            attempt === 3 ||
+            (res.status !== 408 && res.status !== 429 && res.status < 500)
+          ) {
+            return res;
+          }
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 3) throw err;
+        }
+        await new Promise((r) =>
+          setTimeout(r, 300 * Math.pow(2, attempt - 1))
         );
-        return makeResponseFromBytes(assembled, 'application/octet-stream');
       }
-
-      if (parsed.pathname.endsWith('/ort/ort-wasm-simd-threaded.wasm')) {
-        const assembled = await loadWasmBinarySelfHosted(origin);
-        return makeResponseFromBytes(assembled, 'application/wasm');
-      }
-
-      return fetchWithRetry(
-        baseFetch,
-        input,
-        { ...init, credentials: 'same-origin' },
-        { maxAttempts: 3, baseDelayMs: 250 }
-      );
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
     };
-
-    env.fetch = customSameOriginFetch;
-
-    // Also guard direct ORT sub-fetches inside the worker so chunks/same-origin
-    // policy apply even if Emscripten calls globalThis.fetch directly.
-    globalThis.fetch = customSameOriginFetch as typeof fetch;
   }
 
   const onnxEnv = env.backends?.onnx;
   if (!onnxEnv?.wasm) return;
 
+  const prefix = `${origin}/ort/`;
+  const ua = typeof self.navigator !== 'undefined' ? self.navigator.userAgent : '';
+  const isSafariBelow26 =
+    /Safari\//.test(ua) &&
+    !/Chrome\/|Chromium\/|Edg\//.test(ua) &&
+    Number((ua.match(/Version\/(\d+)/) || [])[1] || 99) < 26;
+  const suffix = isSafariBelow26 && !('gpu' in self.navigator) ? '' : '.asyncify';
+
   onnxEnv.wasm.wasmPaths = {
-    mjs: `${origin}/ort/ort-wasm-simd-threaded.mjs`,
-    wasm: `${origin}/ort/ort-wasm-simd-threaded.wasm`,
+    mjs: `${prefix}ort-wasm-simd-threaded${suffix}.mjs`,
+    wasm: `${prefix}ort-wasm-simd-threaded${suffix}.wasm`,
   };
   onnxEnv.wasm.simd = bench?.simd ?? true;
   const cores =
@@ -294,49 +248,122 @@ async function warmupEngine(engine: LoadedEngine): Promise<void> {
   await modelFn({ pixel_values });
 }
 
-async function loadSelfHostedOrmbg(bench?: BenchOptions): Promise<LoadedEngine> {
-  configureSelfHostedEnv(bench);
-  downloadState.modelLoaded = 0;
-  downloadState.wasmLoaded = 0;
-  downloadState.maxPct = 2;
+async function loadSpecificModel(
+  modelId: string,
+  backend: 'webgpu' | 'wasm',
+  label: string,
+  bench?: BenchOptions
+): Promise<LoadedEngine> {
+  configureWorkerEnv(bench);
 
-  const progress_callback = makeProgressTracker('ORMBG');
+  const progress_callback = makeProgressTracker(label);
 
-  const processor = await AutoProcessor.from_pretrained(ORMBG_MODEL_ID, {
-    local_files_only: true,
+  const processor = await retryWithBackoff(
+    () =>
+      AutoProcessor.from_pretrained(modelId, {
+        progress_callback,
+      }),
+    3,
+    350
+  );
+
+  const chosenDtype =
+    backend === 'webgpu' ? 'fp16' : bench?.dtype || 'q8';
+
+  const modelOptions: Record<string, unknown> = {
     progress_callback,
-  });
-
-  const chosenDtype = (bench?.dtype || 'q8') as 'q8' | 'fp32' | 'fp16' | 'int8' | 'uint8' | 'q4';
-
-  const model = await AutoModel.from_pretrained(ORMBG_MODEL_ID, {
-    local_files_only: true,
-    progress_callback,
-    device: 'wasm',
+    device: backend,
     dtype: chosenDtype,
-  });
+  };
+
+  const model = await retryWithBackoff(
+    () => AutoModel.from_pretrained(modelId, modelOptions),
+    3,
+    450
+  );
 
   const engine: LoadedEngine = {
-    modelId: ORMBG_MODEL_ID,
-    modelName: 'ORMBG',
-    backend: 'wasm',
+    modelId,
+    modelName: label,
+    backend,
     dtype: chosenDtype,
     model,
     processor,
   };
 
-  emitDownloadProgress(MAX_LOADING_PROGRESS, 'ORMBG warm up ho raha hai...');
+  post({
+    type: 'progress',
+    progress: MAX_LOADING_PROGRESS,
+    statusText: `${label} warm up ho raha hai...`,
+    modelName: label,
+    stage: 'loading',
+  });
+
   await warmupEngine(engine);
   return engine;
 }
 
-async function getEngine(bench?: BenchOptions): Promise<LoadedEngine> {
-  if (cachedEngine) return cachedEngine;
+async function getEngine(
+  bench?: BenchOptions,
+  forceOrmbg = false
+): Promise<LoadedEngine> {
+  const mustUseOrmbg = Boolean(forceOrmbg) || isMobileOrSlowDevice();
+
+  if (cachedEngine) {
+    if (!mustUseOrmbg || cachedEngine.modelId === ORMBG_MODEL) {
+      return cachedEngine;
+    }
+    cachedEngine = null;
+  }
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
-    emitDownloadProgress(2, 'ORMBG model tayyar ho raha hai...');
-    const engine = await loadSelfHostedOrmbg(bench);
+    const hasWebGPU = mustUseOrmbg ? false : await detectWebGPU(1500);
+
+    if (hasWebGPU && !mustUseOrmbg) {
+      try {
+        post({
+          type: 'progress',
+          progress: 2,
+          statusText: 'BiRefNet Lite load ho raha hai...',
+          modelName: 'BiRefNet Lite',
+          stage: 'loading',
+        });
+        const engine = await loadSpecificModel(
+          BIREFNET_MODEL,
+          'webgpu',
+          'BiRefNet Lite',
+          bench
+        );
+        cachedEngine = engine;
+        post({
+          type: 'ready',
+          modelName: engine.modelName,
+          backend: engine.backend,
+          diagnostics: readDiagnostics(engine.dtype),
+        });
+        return engine;
+      } catch (webgpuErr) {
+        console.warn(
+          'BiRefNet_lite WebGPU failed, falling back to ORMBG WASM:',
+          webgpuErr
+        );
+        post({
+          type: 'progress',
+          progress: 4,
+          statusText: 'Tez model par switch ho raha hai…',
+          modelName: 'ORMBG',
+          stage: 'loading',
+        });
+      }
+    }
+
+    const engine = await loadSpecificModel(
+      ORMBG_MODEL,
+      'wasm',
+      'ORMBG',
+      bench
+    );
     cachedEngine = engine;
     post({
       type: 'ready',
@@ -536,7 +563,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   if (data.type === 'preload') {
     try {
-      await getEngine(data.bench);
+      await getEngine(data.bench, data.forceOrmbg);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       post({
@@ -563,29 +590,78 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   try {
     const wasReady = Boolean(cachedEngine);
-    const engine = await getEngine(data.bench);
+    let engine = await getEngine(data.bench, data.forceOrmbg);
     if (!wasReady) {
       startTime = performance.now();
     }
 
-    const result = await runInferenceWithEngine(
-      engine,
-      rgba,
-      data.width,
-      data.height,
-      fullRgba,
-      fullWidth,
-      fullHeight,
-      qualityMode
-    );
-    post(
-      {
-        type: 'result',
-        ...result,
-        elapsedMs: Math.round(performance.now() - startTime),
-      },
-      [result.rgbaBuffer]
-    );
+    try {
+      const result = await runInferenceWithEngine(
+        engine,
+        rgba,
+        data.width,
+        data.height,
+        fullRgba,
+        fullWidth,
+        fullHeight,
+        qualityMode
+      );
+      post(
+        {
+          type: 'result',
+          ...result,
+          elapsedMs: Math.round(performance.now() - startTime),
+        },
+        [result.rgbaBuffer]
+      );
+    } catch (inferErr) {
+      if (engine.modelId === BIREFNET_MODEL) {
+        console.warn('BiRefNet inference failed, retrying with ORMBG:', inferErr);
+        post({
+          type: 'progress',
+          progress: 10,
+          statusText: 'Tez model par switch ho raha hai…',
+          modelName: 'ORMBG',
+          stage: 'loading',
+        });
+        cachedEngine = null;
+        loadPromise = null;
+        engine = await loadSpecificModel(
+          ORMBG_MODEL,
+          'wasm',
+          'ORMBG',
+          data.bench
+        );
+        cachedEngine = engine;
+        post({
+          type: 'ready',
+          modelName: engine.modelName,
+          backend: engine.backend,
+          diagnostics: readDiagnostics(engine.dtype),
+        });
+        const fallbackStart = performance.now();
+        const fallbackResult = await runInferenceWithEngine(
+          engine,
+          rgba,
+          data.width,
+          data.height,
+          fullRgba,
+          fullWidth,
+          fullHeight,
+          qualityMode
+        );
+        post(
+          {
+            type: 'result',
+            ...fallbackResult,
+            elapsedMs: Math.round(performance.now() - fallbackStart),
+          },
+          [fallbackResult.rgbaBuffer]
+        );
+      } else {
+        throw inferErr;
+      }
+    }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     post({

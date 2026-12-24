@@ -154,7 +154,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
   const workerRetryAttemptedRef = useRef<boolean>(false);
   const isRecoveringRef = useRef<boolean>(false);
-  const forceOrmbgRef = useRef<boolean>(true);
+  const forceOrmbgRef = useRef<boolean>(isMobileOrSlowDevice());
   const watchdogFallbackUsedRef = useRef<boolean>(false);
   const autoRetryCountRef = useRef<number>(0);
   const noProgressWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
