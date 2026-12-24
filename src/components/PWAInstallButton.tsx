@@ -23,7 +23,7 @@ export function PWAInstallButton() {
       <button
         type="button"
         onClick={handleClick}
-        className="inline-flex items-center gap-2 min-h-[40px] sm:min-h-[42px] px-3.5 sm:px-4 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 active:scale-[0.98] transition-all duration-150 shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
+        className="toggle-squash inline-flex items-center gap-2 min-h-[40px] sm:min-h-[42px] px-3.5 sm:px-4 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 shadow-sm whitespace-nowrap shrink-0 cursor-pointer"
       >
         <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
         <span>App Install Karo</span>
@@ -38,7 +38,7 @@ export function PWAInstallButton() {
           onClick={() => setShowGuide(false)}
         >
           <div
-            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-white p-6 shadow-2xl border border-slate-200"
+            className="animate-origin-pop origin-bottom sm:origin-top-right w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-white p-6 shadow-2xl border border-slate-200"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-4 sm:hidden" />
@@ -53,7 +53,7 @@ export function PWAInstallButton() {
                 type="button"
                 onClick={() => setShowGuide(false)}
                 aria-label="Band karein"
-                className="min-w-[40px] min-h-[40px] -mt-1.5 -mr-1.5 flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer"
+                className="toggle-squash min-w-[40px] min-h-[40px] -mt-1.5 -mr-1.5 flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -89,7 +89,7 @@ export function PWAInstallButton() {
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              className="mt-6 w-full min-h-[44px] rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition-colors cursor-pointer"
+              className="toggle-squash mt-6 w-full min-h-[44px] rounded-xl bg-slate-900 text-white text-sm font-semibold hover:bg-slate-800 transition-colors cursor-pointer"
             >
               Samajh Aa Gaya
             </button>

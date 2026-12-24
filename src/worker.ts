@@ -10,7 +10,7 @@ export interface Env {
   IMAGES?: {
     input(body: unknown): {
       transform(options: { segment: 'foreground' }): {
-        output(options: { format: string }): Promise<{
+        output(options: { format: string; quality?: number }): Promise<{
           response(): Promise<Response>;
         }>;
       };
@@ -77,7 +77,26 @@ export default {
           );
         }
 
-        const result = await env.IMAGES.input(request.body).transform({ segment: 'foreground' }).output({ format: 'image/png' });
+        const contentType = request.headers.get('content-type') || '';
+        let imageStream: unknown = request.body;
+
+        if (contentType.includes('multipart/form-data')) {
+          const form = await request.formData();
+          const uploaded = form.get('file') ?? form.get('image');
+          if (!(uploaded instanceof File)) {
+            return Response.json({ error: 'Missing image file' }, { status: 400 });
+          }
+          if (uploaded.size > 12 * 1024 * 1024) {
+            return Response.json({ error: 'File size exceeds 12MB limit' }, { status: 413 });
+          }
+          imageStream = uploaded.stream();
+        } else if (!imageStream) {
+          return Response.json({ error: 'Empty request body' }, { status: 400 });
+        }
+
+        const result = await env.IMAGES.input(imageStream)
+          .transform({ segment: 'foreground' })
+          .output({ format: 'image/webp', quality: 95 });
         const cfResponse = await result.response();
 
         const headers = new Headers(cfResponse.headers);

@@ -33,6 +33,15 @@ import {
 import { isMobileOrSlowDevice } from '../utils/deviceDetection';
 import { BeforeAfterSlider } from './BeforeAfterSlider';
 import { ImageDropzone } from './ImageDropzone';
+import {
+  AnimatedCheckmark,
+  MagneticButton,
+  OdometerText,
+  SkeletonShimmer,
+  TiltCard,
+  usePrefersReducedMotion,
+} from './MotionPrimitives';
+import { useToast } from './ToastStack';
 import bgRemoveWorkerUrl from '../workers/bgRemoveWorker.ts?worker&url';
 
 type ProcessStatus = 'idle' | 'processing' | 'done' | 'error';
@@ -128,6 +137,11 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const [customSolidColor, setCustomSolidColor] = useState('#2563EB');
   const [previewAfterUrl, setPreviewAfterUrl] = useState<string | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadSuccess, setDownloadSuccess] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
+
+  const reducedMotion = usePrefersReducedMotion();
+  const { pushToast } = useToast();
 
   const workerRef = useRef<Worker | null>(null);
   const fullResCutoutRef = useRef<HTMLCanvasElement | null>(null);
@@ -137,6 +151,8 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const customBgObjectUrlRef = useRef<string | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
   const customBgInputRef = useRef<HTMLInputElement>(null);
+  const resetTimerRef = useRef<number | null>(null);
+  const downloadSuccessTimerRef = useRef<number | null>(null);
 
   // Latest-state refs for persistent worker message handler
   const statusRef = useRef<ProcessStatus>('idle');
@@ -496,6 +512,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           skipNextBgEffectRef.current = true;
           setElapsedMs(Math.max(100, measuredMs));
           setStatus('done');
+          pushToast('success', 'Background saaf ho gaya!');
         } else if (msg.type === 'error') {
           inCriticalPhaseRef.current = false;
           clearPreloadWatchdog();
@@ -637,6 +654,8 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   useEffect(() => {
     return () => {
       clearPreloadWatchdog();
+      if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
+      if (downloadSuccessTimerRef.current) window.clearTimeout(downloadSuccessTimerRef.current);
       workerRef.current?.terminate();
       workerRef.current = null;
       revokeUrl(sourceObjectUrlRef);
@@ -792,9 +811,8 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
       try {
         let uploadFile = file;
-        const maxLong = Math.max(file.size, 0);
 
-        // Pre-flight downscale/re-encode if >1920 or >2.5MB
+        // Pre-flight downscale/re-encode if >1600px or >1.5MB for fast mobile uploads
         const tempObjUrl = URL.createObjectURL(file);
         const img = await loadImageElement(tempObjUrl);
         URL.revokeObjectURL(tempObjUrl);
@@ -803,18 +821,22 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         const natW = img.naturalWidth;
         const natH = img.naturalHeight;
 
+        const displayUrl = URL.createObjectURL(file);
+        revokeUrl(sourceObjectUrlRef);
+        sourceObjectUrlRef.current = displayUrl;
+
         const meta: LoadedImageMeta = {
           name: file.name || 'photo.png',
           sizeBytes: file.size,
           width: natW,
           height: natH,
           mimeType: file.type || 'image/png',
-          objectUrl: URL.createObjectURL(file),
+          objectUrl: displayUrl,
         };
         setImageMeta(meta);
 
-        if (Math.max(natW, natH) > 1920 || file.size > 2.5 * 1024 * 1024) {
-          const scale = 1920 / Math.max(natW, natH);
+        if (Math.max(natW, natH) > 1600 || file.size > 1.5 * 1024 * 1024) {
+          const scale = Math.min(1, 1600 / Math.max(natW, natH));
           const reqW = Math.max(1, Math.round(natW * scale));
           const reqH = Math.max(1, Math.round(natH * scale));
           const canvas = document.createElement('canvas');
@@ -824,7 +846,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           if (ctx) {
             ctx.drawImage(img, 0, 0, reqW, reqH);
             const blob = await new Promise<Blob | null>((resolve) =>
-              canvas.toBlob(resolve, 'image/jpeg', 0.92)
+              canvas.toBlob(resolve, 'image/jpeg', 0.88)
             );
             if (blob) {
               uploadFile = new File([blob], file.name.replace(/\.[^/.]+$/, '') + '.jpg', {
@@ -856,39 +878,53 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         const resultBlob = await res.blob();
         const resultImgUrl = URL.createObjectURL(resultBlob);
         const resultImg = await loadImageElement(resultImgUrl);
-        URL.revokeObjectURL(resultImgUrl);
 
+        const outW = resultImg.naturalWidth || natW;
+        const outH = resultImg.naturalHeight || natH;
         const outCanvas = document.createElement('canvas');
-        outCanvas.width = natW;
-        outCanvas.height = natH;
+        outCanvas.width = outW;
+        outCanvas.height = outH;
         const ctx = outCanvas.getContext('2d');
-        if (!ctx) throw new Error('Canvas context unavailable');
-        ctx.drawImage(resultImg, 0, 0, natW, natH);
+        if (!ctx) {
+          URL.revokeObjectURL(resultImgUrl);
+          throw new Error('Canvas context unavailable');
+        }
+        ctx.drawImage(resultImg, 0, 0, outW, outH);
         fullResCutoutRef.current = outCanvas;
 
         const tElapsed = Math.round(performance.now() - tStart);
         setElapsedMs(tElapsed);
         setModelUsed('Cloudflare AI');
-        setBackendUsed('webgpu');
+        setBackendUsed('');
         setProgress(100);
         setStatusText('Tayyar hai!');
 
-        await updateLivePreview(selectedBgRef.current, customBgUrlRef.current);
+        if (selectedBgRef.current.type === 'transparent') {
+          revokeUrl(previewObjectUrlRef);
+          previewObjectUrlRef.current = resultImgUrl;
+          setPreviewAfterUrl(resultImgUrl);
+        } else {
+          URL.revokeObjectURL(resultImgUrl);
+          await updateLivePreview(selectedBgRef.current, customBgUrlRef.current);
+        }
         skipNextBgEffectRef.current = true;
         setStatus('done');
+        pushToast('success', 'Background saaf ho gaya!');
       } catch (err) {
         console.warn('Server background removal failed, falling back to browser worker:', err);
         // Fallback to browser worker engine
         if (sourceImgRef.current) {
           dispatchRemovalToWorker(sourceImgRef.current, true, true, qualityModeRef.current);
         } else {
+          const msg = 'Background remove karne mein masla aaya. Dobara koshish karein.';
           setStatus('error');
-          setErrorMsg('Background remove karne mein masla aaya. Dobara koshish karein.');
+          setErrorMsg(msg);
           setErrorDetail(err instanceof Error ? err.message : String(err));
+          pushToast('error', msg);
         }
       }
     },
-    [dispatchRemovalToWorker, updateLivePreview]
+    [dispatchRemovalToWorker, pushToast, updateLivePreview]
   );
 
   const handleCustomBgFile = (file: File | null | undefined) => {
@@ -914,15 +950,21 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       const suffix = selectedBg.type === 'transparent' ? 'no-bg' : `bg-${selectedBg.id}`;
       const filename = buildDownloadFilename(imageMeta.name, suffix, 'png');
       triggerBlobDownload(blob, filename);
+      setDownloadSuccess(true);
+      if (downloadSuccessTimerRef.current) window.clearTimeout(downloadSuccessTimerRef.current);
+      downloadSuccessTimerRef.current = window.setTimeout(() => setDownloadSuccess(false), 1800);
+      pushToast('success', 'PNG download shuru ho gayi!');
     } catch (err) {
-      setErrorMsg('Download karne mein masla aaya. Dobara try karein.');
+      const msg = 'Download karne mein masla aaya. Dobara try karein.';
+      setErrorMsg(msg);
       setErrorDetail(err instanceof Error ? err.message : String(err));
+      pushToast('error', msg);
     } finally {
       setIsDownloading(false);
     }
   };
 
-  const handleReset = () => {
+  const performReset = useCallback(() => {
     // Keep the loaded AI worker + cached model alive for fast repeat photos!
     revokeUrl(sourceObjectUrlRef);
     revokeUrl(previewObjectUrlRef);
@@ -936,6 +978,18 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     setErrorMsg(null);
     setErrorDetail(null);
     setSelectedBg(TRANSPARENT_BG);
+    setDownloadSuccess(false);
+    setIsResetting(false);
+  }, []);
+
+  const handleReset = () => {
+    if (reducedMotion) {
+      performReset();
+      return;
+    }
+    setIsResetting(true);
+    if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = window.setTimeout(performReset, 150);
   };
 
   const renderQualityToggle = () => (
@@ -943,15 +997,22 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       role="group"
       aria-label="Quality mode"
       data-testid="quality-toggle"
-      className="inline-flex items-center p-0.5 rounded-full bg-slate-100 border border-slate-200/90 text-xs font-semibold"
+      className="relative inline-grid grid-cols-2 items-center p-0.5 rounded-full bg-slate-100 border border-slate-200/90 text-xs font-semibold"
     >
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-full bg-white shadow-2xs transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+        style={{
+          transform: qualityMode === 'fast' ? 'translateX(100%)' : 'translateX(0%)',
+        }}
+      />
       <button
         type="button"
         aria-pressed={qualityMode === 'hd'}
         onClick={() => handleQualityModeChange('hd')}
-        className={`px-3 py-1 rounded-full transition-all cursor-pointer whitespace-nowrap ${
+        className={`toggle-squash relative z-10 px-3 py-1 rounded-full cursor-pointer whitespace-nowrap ${
           qualityMode === 'hd'
-            ? 'bg-white text-blue-700 shadow-2xs'
+            ? 'text-blue-700'
             : 'text-slate-600 hover:text-slate-900'
         }`}
       >
@@ -961,9 +1022,9 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         type="button"
         aria-pressed={qualityMode === 'fast'}
         onClick={() => handleQualityModeChange('fast')}
-        className={`px-3 py-1 rounded-full transition-all cursor-pointer whitespace-nowrap ${
+        className={`toggle-squash relative z-10 px-3 py-1 rounded-full cursor-pointer whitespace-nowrap ${
           qualityMode === 'fast'
-            ? 'bg-white text-blue-700 shadow-2xs'
+            ? 'text-blue-700'
             : 'text-slate-600 hover:text-slate-900'
         }`}
       >
@@ -1005,8 +1066,12 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const aspectRatio = imageMeta.width / Math.max(1, imageMeta.height);
 
   return (
-    <div className="space-y-6">
-      {/* Processing state */}
+    <div
+      className={`space-y-6 transition-all duration-150 ${
+        isResetting ? 'opacity-0 scale-[0.97] pointer-events-none' : 'opacity-100 scale-100'
+      }`}
+    >
+      {/* Processing state with skeleton shimmer handoff */}
       {status === 'processing' && (
         <div
           role="status"
@@ -1020,7 +1085,11 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                   src={imageMeta.objectUrl}
                   alt="Process ho rahi photo"
                   referrerPolicy="no-referrer"
-                  className="w-full max-h-[340px] object-contain opacity-75"
+                  className="w-full max-h-[340px] object-contain opacity-65"
+                />
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0 bg-gradient-to-r from-transparent via-white/55 to-transparent animate-shimmer-sweep pointer-events-none"
                 />
               </div>
             </div>
@@ -1038,7 +1107,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-sm font-semibold text-slate-700 tabular-nums">
                   <span>Progress</span>
-                  <span>{progress}%</span>
+                  <OdometerText value={`${progress}%`} />
                 </div>
                 <div
                   role="progressbar"
@@ -1064,7 +1133,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               <button
                 type="button"
                 onClick={handleReset}
-                className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                className="toggle-squash inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" aria-hidden="true" />
                 <span>Cancel Karo</span>
@@ -1096,7 +1165,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                   <summary className="cursor-pointer hover:text-slate-700 font-medium">
                     Technical tafseel dekhein
                   </summary>
-                  <p className="mt-1.5 font-mono break-all bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                  <p className="animate-origin-pop origin-top-left mt-1.5 font-mono break-all bg-slate-50 p-2.5 rounded-lg border border-slate-200">
                     {errorDetail}
                   </p>
                 </details>
@@ -1113,7 +1182,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                       dispatchRemovalToWorker(sourceImgRef.current, true, true);
                     }
                   }}
-                  className="inline-flex items-center gap-2 min-h-[46px] px-5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 active:scale-[0.98] transition-all cursor-pointer"
+                  className="toggle-squash inline-flex items-center gap-2 min-h-[46px] px-5 rounded-xl bg-blue-600 text-white text-sm font-semibold hover:bg-blue-700 cursor-pointer"
                 >
                   <RefreshCw className="w-4 h-4" aria-hidden="true" />
                   <span>Dobara Koshish Karein</span>
@@ -1121,7 +1190,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                 <button
                   type="button"
                   onClick={handleReset}
-                  className="inline-flex items-center gap-2 min-h-[46px] px-5 rounded-xl border border-slate-200 text-slate-700 text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
+                  className="toggle-squash inline-flex items-center gap-2 min-h-[46px] px-5 rounded-xl border border-slate-200 text-slate-700 text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
                 >
                   <Trash2 className="w-4 h-4" aria-hidden="true" />
                   <span>Nayi Photo Chunein</span>
@@ -1133,33 +1202,44 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       )}
 
       {/* Result workspace */}
-      {status === 'done' && previewAfterUrl && (
+      {status === 'done' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left: Before / After slider */}
+          {/* Left: Before / After slider (never wrapped in TiltCard) */}
           <div className="lg:col-span-7 space-y-3">
-            <BeforeAfterSlider
-              beforeSrc={imageMeta.objectUrl}
-              afterSrc={previewAfterUrl}
-              beforeLabel="Pehle"
-              afterLabel="Baad"
-              aspectRatio={aspectRatio}
-              checkerboardAfter={selectedBg.type === 'transparent'}
-              altBefore="Original photo"
-              altAfter="Background removed photo"
-            />
+            {previewAfterUrl ? (
+              <BeforeAfterSlider
+                beforeSrc={imageMeta.objectUrl}
+                afterSrc={previewAfterUrl}
+                beforeLabel="Pehle"
+                afterLabel="Baad"
+                aspectRatio={aspectRatio}
+                checkerboardAfter={selectedBg.type === 'transparent'}
+                altBefore="Original photo"
+                altAfter="Background removed photo"
+              />
+            ) : (
+              <SkeletonShimmer aspectRatio={aspectRatio} label="Preview tayyar ho raha hai..." />
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs sm:text-sm text-slate-500 tabular-nums">
               <span>
-                {imageMeta.width} × {imageMeta.height} px · {formatFileSize(imageMeta.sizeBytes)}
+                <OdometerText value={`${imageMeta.width} × ${imageMeta.height} px`} /> ·{' '}
+                <OdometerText value={formatFileSize(imageMeta.sizeBytes)} />
               </span>
-              <span data-testid="bg-timing">
-                {modelUsed}
-                {backendUsed === 'webgpu' ? ' (WEBGPU)' : ''} · {(elapsedMs / 1000).toFixed(1)}s
+              <span data-testid="bg-timing" className="inline-flex items-center gap-1">
+                <span>
+                  {modelUsed}
+                  {backendUsed === 'webgpu' && modelUsed !== 'Cloudflare AI' ? ' (WEBGPU)' : ''} ·
+                </span>
+                <OdometerText value={`${(elapsedMs / 1000).toFixed(1)}s`} />
               </span>
             </div>
           </div>
 
           {/* Right: Background picker + Download */}
-          <div className="lg:col-span-5 rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04),0_12px_32px_-16px_rgba(15,23,42,0.1)] space-y-6">
+          <TiltCard
+            maxDeg={1.6}
+            className="lg:col-span-5 rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04),0_12px_32px_-16px_rgba(15,23,42,0.1)] space-y-6"
+          >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h2 className="text-base font-bold text-slate-900 font-display">
@@ -1178,7 +1258,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               <button
                 type="button"
                 onClick={() => setSelectedBg(TRANSPARENT_BG)}
-                className={`w-full flex items-center justify-between min-h-[48px] px-3.5 rounded-xl border transition-all cursor-pointer ${
+                className={`toggle-squash w-full flex items-center justify-between min-h-[48px] px-3.5 rounded-xl border cursor-pointer ${
                   selectedBg.id === 'transparent'
                     ? 'border-blue-600 bg-blue-50/50 text-blue-900'
                     : 'border-slate-200 hover:border-slate-300 text-slate-800'
@@ -1229,7 +1309,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                       aria-label={`${bg.label} background`}
                       aria-pressed={active}
                       onClick={() => setSelectedBg(bg)}
-                      className={`h-11 rounded-xl border transition-all flex items-center justify-center cursor-pointer ${
+                      className={`toggle-squash h-11 rounded-xl border flex items-center justify-center cursor-pointer ${
                         active
                           ? 'border-blue-600 ring-2 ring-blue-600/20 scale-[1.02]'
                           : 'border-slate-200 hover:border-slate-300'
@@ -1267,7 +1347,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                       aria-label={`${bg.label} gradient background`}
                       aria-pressed={active}
                       onClick={() => setSelectedBg(bg)}
-                      className={`h-11 rounded-xl border transition-all flex items-center justify-center cursor-pointer ${
+                      className={`toggle-squash h-11 rounded-xl border flex items-center justify-center cursor-pointer ${
                         active
                           ? 'border-blue-600 ring-2 ring-blue-600/20 scale-[1.02]'
                           : 'border-slate-200 hover:border-slate-300'
@@ -1304,7 +1384,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               <button
                 type="button"
                 onClick={() => customBgInputRef.current?.click()}
-                className={`w-full flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl border border-dashed text-sm font-semibold transition-colors cursor-pointer ${
+                className={`toggle-squash w-full flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl border border-dashed text-sm font-semibold transition-colors cursor-pointer ${
                   selectedBg.type === 'custom'
                     ? 'border-blue-600 bg-blue-50/50 text-blue-700'
                     : 'border-slate-300 text-slate-700 hover:border-blue-400 hover:bg-slate-50'
@@ -1319,26 +1399,44 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
             {/* Primary Download & Reset */}
             <div className="pt-2 border-t border-slate-100 space-y-2.5">
-              <button
+              <MagneticButton
                 type="button"
                 disabled={isDownloading}
                 onClick={() => void handleDownload()}
-                className="w-full inline-flex items-center justify-center gap-2 min-h-[50px] px-6 rounded-xl bg-blue-600 text-white text-base font-semibold hover:bg-blue-700 active:scale-[0.98] transition-all shadow-[0_6px_18px_-6px_rgba(37,99,235,0.55)] cursor-pointer disabled:opacity-60"
+                className={`toggle-squash w-full inline-flex items-center justify-center gap-2 min-h-[50px] px-6 rounded-xl text-white text-base font-semibold cursor-pointer disabled:opacity-60 ${
+                  downloadSuccess
+                    ? 'bg-emerald-600 hover:bg-emerald-700 shadow-[0_6px_18px_-6px_rgba(5,150,105,0.5)]'
+                    : 'bg-blue-600 hover:bg-blue-700 shadow-[0_6px_18px_-6px_rgba(37,99,235,0.55)]'
+                }`}
               >
-                <Download className="w-5 h-5 shrink-0" aria-hidden="true" />
-                <span>{isDownloading ? 'Export ho raha hai...' : 'Download Karo (PNG)'}</span>
-              </button>
+                {isDownloading ? (
+                  <>
+                    <Loader2 className="w-5 h-5 shrink-0 animate-spin" aria-hidden="true" />
+                    <span>PNG Ban Raha Hai...</span>
+                  </>
+                ) : downloadSuccess ? (
+                  <>
+                    <AnimatedCheckmark className="w-5 h-5 text-white shrink-0" />
+                    <span>Download Tayyar!</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-5 h-5 shrink-0" aria-hidden="true" />
+                    <span>Download Karo (PNG)</span>
+                  </>
+                )}
+              </MagneticButton>
 
               <button
                 type="button"
                 onClick={handleReset}
-                className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-200 text-slate-700 text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
+                className="toggle-squash w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-200 text-slate-700 text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4 shrink-0" aria-hidden="true" />
                 <span>Nayi Photo Chunein</span>
               </button>
             </div>
-          </div>
+          </TiltCard>
         </div>
       )}
     </div>

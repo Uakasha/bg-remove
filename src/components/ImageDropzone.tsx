@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Upload, Image as ImageIcon, AlertCircle } from 'lucide-react';
 import { isValidImageFile } from '../utils/imageMath';
 import { SAMPLE_IMAGES } from '../types/studio';
+import { MagneticButton } from './MotionPrimitives';
 
 interface ImageDropzoneProps {
   onFileSelected: (file: File) => void;
@@ -100,7 +101,7 @@ export function ImageDropzone({
         }}
         className={`relative rounded-3xl border-2 border-dashed transition-all duration-200 px-6 py-10 sm:py-14 text-center ${
           isDragging
-            ? 'border-blue-600 bg-blue-50/70'
+            ? 'border-blue-600 bg-blue-50/75 -translate-y-1.5 scale-[1.015] shadow-[0_22px_48px_-16px_rgba(37,99,235,0.22)]'
             : 'border-slate-200 bg-slate-50/70 hover:border-blue-300 hover:bg-blue-50/30'
         }`}
       >
@@ -117,7 +118,11 @@ export function ImageDropzone({
           }}
         />
 
-        <div className="mx-auto w-14 h-14 rounded-2xl bg-white border border-slate-200/80 shadow-xs flex items-center justify-center text-blue-600 mb-5">
+        <div
+          className={`mx-auto w-14 h-14 rounded-2xl bg-white border border-slate-200/80 shadow-xs flex items-center justify-center text-blue-600 mb-5 transition-transform duration-200 ${
+            isDragging ? '-translate-y-1 scale-110' : ''
+          }`}
+        >
           <Upload className="w-6 h-6" aria-hidden="true" />
         </div>
 
@@ -129,15 +134,15 @@ export function ImageDropzone({
         </p>
 
         <div className="mt-6 flex flex-col sm:flex-row items-center justify-center gap-3">
-          <button
+          <MagneticButton
             type="button"
             disabled={disabled}
             onClick={() => inputRef.current?.click()}
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[48px] px-7 rounded-xl bg-blue-600 text-white text-sm sm:text-base font-semibold hover:bg-blue-700 active:scale-[0.98] transition-all duration-150 shadow-[0_6px_18px_-6px_rgba(37,99,235,0.55)] cursor-pointer disabled:opacity-50"
+            className="toggle-squash w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[48px] px-7 rounded-xl bg-blue-600 text-white text-sm sm:text-base font-semibold hover:bg-blue-700 shadow-[0_6px_18px_-6px_rgba(37,99,235,0.55)] cursor-pointer disabled:opacity-50"
           >
             <ImageIcon className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Gallery Se Chunein</span>
-          </button>
+          </MagneticButton>
         </div>
 
         <p className="mt-4 text-xs text-slate-500 tracking-wide">
@@ -167,7 +172,7 @@ export function ImageDropzone({
               type="button"
               disabled={disabled || loadingSampleId !== null}
               onClick={() => handleSampleClick(sample)}
-              className="group inline-flex items-center gap-2.5 min-h-[44px] pl-1.5 pr-3.5 py-1.5 rounded-xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/40 transition-all duration-150 cursor-pointer disabled:opacity-60 shadow-2xs"
+              className="toggle-squash group inline-flex items-center gap-2.5 min-h-[44px] pl-1.5 pr-3.5 py-1.5 rounded-xl bg-white border border-slate-200 hover:border-blue-400 hover:bg-blue-50/40 cursor-pointer disabled:opacity-60 shadow-2xs"
             >
               <img
                 src={sample.url}

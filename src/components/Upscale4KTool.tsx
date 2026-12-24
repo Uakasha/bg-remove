@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, RotateCcw, Sparkles } from 'lucide-react';
+import { Download, Loader2, RotateCcw } from 'lucide-react';
 import type { LoadedImageMeta } from '../types/studio';
 import {
   canvasToBlob,
@@ -19,6 +19,15 @@ import {
 } from '../utils/imageMath';
 import { BeforeAfterSlider } from './BeforeAfterSlider';
 import { ImageDropzone } from './ImageDropzone';
+import {
+  AnimatedCheckmark,
+  MagneticButton,
+  OdometerText,
+  SkeletonShimmer,
+  TiltCard,
+  usePrefersReducedMotion,
+} from './MotionPrimitives';
+import { useToast } from './ToastStack';
 
 const RESOLUTION_OPTIONS: { id: ResolutionPreset; label: string; pxLabel: string }[] = [
   { id: 'hd', label: 'HD', pxLabel: '1920px' },
@@ -40,13 +49,20 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
   const [previewAfterUrl, setPreviewAfterUrl] = useState<string | null>(null);
   const [measuredBytes, setMeasuredBytes] = useState<number | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportSuccess, setExportSuccess] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
   const [isRenderingPreview, setIsRenderingPreview] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const reducedMotion = usePrefersReducedMotion();
+  const { pushToast } = useToast();
 
   const sourceImgRef = useRef<HTMLImageElement | null>(null);
   const sourceObjectUrlRef = useRef<string | null>(null);
   const previewObjectUrlRef = useRef<string | null>(null);
   const estimateTimeoutRef = useRef<number | null>(null);
+  const resetTimerRef = useRef<number | null>(null);
+  const successTimerRef = useRef<number | null>(null);
 
   const revokeUrl = (ref: React.MutableRefObject<string | null>) => {
     if (ref.current) {
@@ -58,6 +74,8 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
   useEffect(() => {
     return () => {
       if (estimateTimeoutRef.current) window.clearTimeout(estimateTimeoutRef.current);
+      if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
+      if (successTimerRef.current) window.clearTimeout(successTimerRef.current);
       revokeUrl(sourceObjectUrlRef);
       revokeUrl(previewObjectUrlRef);
     };
@@ -208,15 +226,21 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
       const filename = buildDownloadFilename(imageMeta.name, preset, ext);
       setMeasuredBytes(blob.size);
       triggerBlobDownload(blob, filename);
+      setExportSuccess(true);
+      if (successTimerRef.current) window.clearTimeout(successTimerRef.current);
+      successTimerRef.current = window.setTimeout(() => setExportSuccess(false), 1800);
+      pushToast('success', `${preset.toUpperCase()} ${ext.toUpperCase()} download ho rahi hai!`);
     } catch (err) {
-      setErrorMsg('4K photo export karne mein masla aaya. Kam resolution ya JPG/WEBP try karein.');
+      const msg = '4K photo export karne mein masla aaya. Kam resolution ya JPG/WEBP try karein.';
+      setErrorMsg(msg);
+      pushToast('error', msg);
       console.error(err);
     } finally {
       setIsExporting(false);
     }
   };
 
-  const handleReset = () => {
+  const performReset = useCallback(() => {
     if (estimateTimeoutRef.current) window.clearTimeout(estimateTimeoutRef.current);
     revokeUrl(sourceObjectUrlRef);
     revokeUrl(previewObjectUrlRef);
@@ -225,6 +249,18 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
     setPreviewAfterUrl(null);
     setMeasuredBytes(null);
     setErrorMsg(null);
+    setExportSuccess(false);
+    setIsResetting(false);
+  }, []);
+
+  const handleReset = () => {
+    if (reducedMotion) {
+      performReset();
+      return;
+    }
+    setIsResetting(true);
+    if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = window.setTimeout(performReset, 150);
   };
 
   if (!imageMeta || !targetDims) {
@@ -248,8 +284,17 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
     extensionForFormat(format)
   );
 
+  const formatIndex = Math.max(
+    0,
+    FORMAT_OPTIONS.findIndex((opt) => opt.id === format)
+  );
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+    <div
+      className={`grid grid-cols-1 lg:grid-cols-12 gap-6 items-start transition-all duration-150 ${
+        isResetting ? 'opacity-0 scale-[0.97] pointer-events-none' : 'opacity-100 scale-100'
+      }`}
+    >
       {/* Left: Before / After slider */}
       <div className="lg:col-span-7 space-y-3">
         {previewAfterUrl ? (
@@ -263,13 +308,10 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
             altAfter={`Upscaled ${preset.toUpperCase()} photo`}
           />
         ) : (
-          <div
-            className="w-full rounded-2xl border border-slate-200 bg-slate-50 flex flex-col items-center justify-center gap-3 text-slate-500 text-sm"
-            style={{ aspectRatio: String(Math.max(0.68, Math.min(1.85, aspectRatio))) }}
-          >
-            <Sparkles className="w-6 h-6 text-blue-600" aria-hidden="true" />
-            <span>Enhanced preview tayyar ho raha hai...</span>
-          </div>
+          <SkeletonShimmer
+            aspectRatio={aspectRatio}
+            label="Enhanced preview tayyar ho raha hai..."
+          />
         )}
 
         {/* Clear Original vs New Comparison Bar */}
@@ -277,10 +319,10 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
           <div className="rounded-2xl bg-slate-50 border border-slate-200/80 px-4 py-3">
             <p className="text-xs font-semibold text-slate-500">Pehle (Original)</p>
             <p className="mt-0.5 text-sm sm:text-base font-bold text-slate-900 tabular-nums">
-              {imageMeta.width} × {imageMeta.height} px
+              <OdometerText value={`${imageMeta.width} × ${imageMeta.height} px`} />
             </p>
             <p className="text-xs text-slate-600 tabular-nums">
-              Size: {formatFileSize(imageMeta.sizeBytes)}
+              Size: <OdometerText value={formatFileSize(imageMeta.sizeBytes)} />
             </p>
           </div>
           <div className="rounded-2xl bg-blue-50/70 border border-blue-200/80 px-4 py-3">
@@ -291,20 +333,23 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
               data-testid="upscale-target-dims"
               className="mt-0.5 text-sm sm:text-base font-bold text-slate-900 tabular-nums"
             >
-              {targetDims.width} × {targetDims.height} px
+              <OdometerText value={`${targetDims.width} × ${targetDims.height} px`} />
             </p>
             <p
               data-testid="upscale-target-size"
               className="text-xs text-slate-700 tabular-nums"
             >
-              Andazan Size: ~{formatFileSize(displayNewSize)}
+              Andazan Size: <OdometerText value={`~${formatFileSize(displayNewSize)}`} />
             </p>
           </div>
         </div>
       </div>
 
       {/* Right: Controls card */}
-      <div className="lg:col-span-5 rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04),0_12px_32px_-16px_rgba(15,23,42,0.1)] space-y-6">
+      <TiltCard
+        maxDeg={1.6}
+        className="lg:col-span-5 rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04),0_12px_32px_-16px_rgba(15,23,42,0.1)] space-y-6"
+      >
         <div>
           <h2 className="text-base font-bold text-slate-900 font-display">
             4K Conversion Settings
@@ -328,7 +373,7 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
                   type="button"
                   aria-pressed={active}
                   onClick={() => setPreset(opt.id)}
-                  className={`min-h-[56px] px-2 py-2 rounded-xl border text-center transition-all cursor-pointer ${
+                  className={`toggle-squash min-h-[56px] px-2 py-2 rounded-xl border text-center cursor-pointer ${
                     active
                       ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
                       : 'border-slate-200 bg-white text-slate-900 hover:border-blue-300 hover:bg-blue-50/40'
@@ -350,10 +395,15 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
           </div>
         </div>
 
-        {/* Format buttons */}
+        {/* Format buttons with sliding pill */}
         <div className="space-y-2.5">
           <span className="text-xs font-semibold text-slate-500">File Format</span>
-          <div className="grid grid-cols-3 gap-2 p-1 bg-slate-100 rounded-xl">
+          <div className="relative grid grid-cols-3 p-1 bg-slate-100 rounded-xl">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-8px)/3)] rounded-lg bg-white shadow-xs transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+              style={{ transform: `translateX(${formatIndex * 100}%)` }}
+            />
             {FORMAT_OPTIONS.map((opt) => {
               const active = format === opt.id;
               return (
@@ -362,9 +412,9 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
                   type="button"
                   aria-pressed={active}
                   onClick={() => setFormat(opt.id)}
-                  className={`min-h-[42px] rounded-lg text-sm font-semibold transition-all cursor-pointer ${
+                  className={`toggle-squash relative z-10 min-h-[42px] rounded-lg text-sm font-semibold cursor-pointer ${
                     active
-                      ? 'bg-white text-slate-900 shadow-xs'
+                      ? 'text-slate-900'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -385,7 +435,11 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
               Quality
             </label>
             <span className="font-bold text-slate-900 tabular-nums text-xs">
-              {format === 'image/png' ? '100% (Lossless)' : `${quality}%`}
+              {format === 'image/png' ? (
+                '100% (Lossless)'
+              ) : (
+                <OdometerText value={`${quality}%`} />
+              )}
             </span>
           </div>
           {format === 'image/png' ? (
@@ -417,19 +471,33 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
 
         {/* Action buttons */}
         <div className="pt-2 border-t border-slate-100 space-y-2.5">
-          <button
+          <MagneticButton
             type="button"
             disabled={isExporting || isRenderingPreview}
             onClick={() => void handleDownload()}
-            className="w-full inline-flex items-center justify-center gap-2 min-h-[50px] px-6 rounded-xl bg-blue-600 text-white text-base font-semibold hover:bg-blue-700 active:scale-[0.98] transition-all shadow-[0_6px_18px_-6px_rgba(37,99,235,0.55)] cursor-pointer disabled:opacity-60"
+            className={`toggle-squash w-full inline-flex items-center justify-center gap-2 min-h-[50px] px-6 rounded-xl text-white text-base font-semibold cursor-pointer disabled:opacity-60 ${
+              exportSuccess
+                ? 'bg-emerald-600 hover:bg-emerald-700 shadow-[0_6px_18px_-6px_rgba(5,150,105,0.5)]'
+                : 'bg-blue-600 hover:bg-blue-700 shadow-[0_6px_18px_-6px_rgba(37,99,235,0.55)]'
+            }`}
           >
-            <Download className="w-5 h-5 shrink-0" aria-hidden="true" />
-            <span>
-              {isExporting
-                ? `${preset.toUpperCase()} ban raha hai...`
-                : `Download Karo (${preset.toUpperCase()} ${outputExt})`}
-            </span>
-          </button>
+            {isExporting ? (
+              <>
+                <Loader2 className="w-5 h-5 shrink-0 animate-spin" aria-hidden="true" />
+                <span>{preset.toUpperCase()} ban raha hai...</span>
+              </>
+            ) : exportSuccess ? (
+              <>
+                <AnimatedCheckmark className="w-5 h-5 text-white shrink-0" />
+                <span>Download Tayyar!</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-5 h-5 shrink-0" aria-hidden="true" />
+                <span>{`Download Karo (${preset.toUpperCase()} ${outputExt})`}</span>
+              </>
+            )}
+          </MagneticButton>
 
           <p className="text-center text-xs text-slate-500 truncate px-2">
             {outputFilename}
@@ -438,13 +506,13 @@ export function Upscale4KTool({ isActive = true }: { isActive?: boolean }) {
           <button
             type="button"
             onClick={handleReset}
-            className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-200 text-slate-700 text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
+            className="toggle-squash w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-200 text-slate-700 text-sm font-semibold hover:bg-slate-50 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Nayi Photo Chunein</span>
           </button>
         </div>
-      </div>
+      </TiltCard>
     </div>
   );
 }
