@@ -1,5 +1,7 @@
 export type ActiveTool = 'bg-remove' | 'upscale-4k';
 
+export type QualityMode = 'hd' | 'fast';
+
 export type BackgroundPresetType = 'transparent' | 'solid' | 'gradient' | 'custom';
 
 export interface BackgroundOption {
@@ -47,13 +49,16 @@ export interface WorkerProfileStats {
   processorMs: number;
   modelMs: number;
   extractMaskMs: number;
-  resizeMaskMs: number;
+  refineMaskMs: number;
   mattingMs: number;
   workerTotalMs: number;
   inputWidth: number;
   inputHeight: number;
+  fullWidth: number;
+  fullHeight: number;
   maskWidth: number;
   maskHeight: number;
+  qualityMode: QualityMode;
   numThreads: number;
   simd: boolean | string;
   crossOriginIsolated: boolean;
@@ -62,12 +67,9 @@ export interface WorkerProfileStats {
 
 export interface WorkerResultMessage {
   type: 'result';
-  previewRgbaBuffer: ArrayBuffer;
-  previewWidth: number;
-  previewHeight: number;
-  maskBuffer: ArrayBuffer;
-  maskWidth: number;
-  maskHeight: number;
+  rgbaBuffer: ArrayBuffer;
+  width: number;
+  height: number;
   modelUsed: string;
   backend: 'webgpu' | 'wasm';
   elapsedMs: number;

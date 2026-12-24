@@ -7,9 +7,9 @@ import {
 } from '@huggingface/transformers';
 import {
   applyAlphaMattingAndDecontaminate,
-  resizeMaskBilinear,
+  upsampleAndRefineMaskGuided,
 } from '../utils/alphaMatting';
-import type { BgRemoveWorkerResponse } from '../types/studio';
+import type { BgRemoveWorkerResponse, QualityMode } from '../types/studio';
 
 const BIREFNET_MODEL = 'onnx-community/BiRefNet_lite-ONNX';
 const ORMBG_MODEL = 'onnx-community/ormbg-ONNX';
@@ -28,6 +28,10 @@ type WorkerRequest =
       rgbaBuffer: ArrayBuffer;
       width: number;
       height: number;
+      fullRgbaBuffer?: ArrayBuffer;
+      fullWidth?: number;
+      fullHeight?: number;
+      qualityMode?: QualityMode;
       bench?: BenchOptions;
     };
 
@@ -344,7 +348,11 @@ async function runInferenceWithEngine(
   engine: LoadedEngine,
   rgba: Uint8ClampedArray,
   width: number,
-  height: number
+  height: number,
+  fullRgba: Uint8ClampedArray,
+  fullWidth: number,
+  fullHeight: number,
+  qualityMode: QualityMode
 ) {
   const t0 = performance.now();
   const inputImage = new RawImage(rgba, width, height, 4);
@@ -383,8 +391,8 @@ async function runInferenceWithEngine(
 
   post({
     type: 'progress',
-    progress: 88,
-    statusText: 'Edges aur baalon ki detail saaf ho rahi hai...',
+    progress: 86,
+    statusText: 'Full-HD edges aur green spill saaf ho raha hai...',
     modelName: engine.modelName,
     stage: 'matting',
   });
@@ -396,33 +404,43 @@ async function runInferenceWithEngine(
   );
   const tExtractEnd = performance.now();
 
-  // Resize mask to small preview size for instant preview matting
-  const previewMask = resizeMaskBilinear(rawMask, maskW, maskH, width, height);
-  const tResizeEnd = performance.now();
+  // Edge-aware joint bilateral mask refinement guided by original full-res photo
+  const refinedMask = upsampleAndRefineMaskGuided(
+    fullRgba,
+    rawMask,
+    maskW,
+    maskH,
+    fullWidth,
+    fullHeight,
+    { sigmaColor: 22 }
+  );
+  const tRefineEnd = performance.now();
 
-  const previewRgba = applyAlphaMattingAndDecontaminate(rgba, previewMask, width, height, {
-    lowThreshold: 14,
-    highThreshold: 244,
-    featherPasses: 1,
-    decontaminateStrength: 0.85,
-  });
+  const finalRgba = applyAlphaMattingAndDecontaminate(
+    fullRgba,
+    refinedMask,
+    fullWidth,
+    fullHeight,
+    {
+      lowThreshold: 20,
+      highThreshold: 248,
+      erodePasses: 1,
+      featherPasses: 1,
+      decontaminateStrength: 0.92,
+      despillStrength: 0.96,
+    }
+  );
   const tMatEnd = performance.now();
 
   const diag = readDiagnostics(engine.dtype);
 
   return {
-    previewRgbaBuffer: previewRgba.buffer.slice(
-      previewRgba.byteOffset,
-      previewRgba.byteOffset + previewRgba.byteLength
+    rgbaBuffer: finalRgba.buffer.slice(
+      finalRgba.byteOffset,
+      finalRgba.byteOffset + finalRgba.byteLength
     ) as ArrayBuffer,
-    previewWidth: width,
-    previewHeight: height,
-    maskBuffer: rawMask.buffer.slice(
-      rawMask.byteOffset,
-      rawMask.byteOffset + rawMask.byteLength
-    ) as ArrayBuffer,
-    maskWidth: maskW,
-    maskHeight: maskH,
+    width: fullWidth,
+    height: fullHeight,
     modelUsed: engine.modelName,
     backend: engine.backend,
     profile: {
@@ -430,13 +448,16 @@ async function runInferenceWithEngine(
       processorMs: Math.round(tProc - tRgb),
       modelMs: Math.round(tModel - tProc),
       extractMaskMs: Math.round(tExtractEnd - tExtractStart),
-      resizeMaskMs: Math.round(tResizeEnd - tExtractEnd),
-      mattingMs: Math.round(tMatEnd - tResizeEnd),
+      refineMaskMs: Math.round(tRefineEnd - tExtractEnd),
+      mattingMs: Math.round(tMatEnd - tRefineEnd),
       workerTotalMs: Math.round(tMatEnd - t0),
       inputWidth: width,
       inputHeight: height,
+      fullWidth,
+      fullHeight,
       maskWidth: maskW,
       maskHeight: maskH,
+      qualityMode,
       numThreads: diag.numThreads,
       simd: diag.simd,
       crossOriginIsolated: diag.crossOriginIsolated,
@@ -467,6 +488,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   if (data.type !== 'remove-bg') return;
 
   const rgba = new Uint8ClampedArray(data.rgbaBuffer);
+  const fullRgba = data.fullRgbaBuffer
+    ? new Uint8ClampedArray(data.fullRgbaBuffer)
+    : rgba;
+  const fullWidth = data.fullWidth ?? data.width;
+  const fullHeight = data.fullHeight ?? data.height;
+  const qualityMode: QualityMode = data.qualityMode ?? 'hd';
+
   let startTime = performance.now();
 
   try {
@@ -478,14 +506,23 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
 
     try {
-      const result = await runInferenceWithEngine(engine, rgba, data.width, data.height);
+      const result = await runInferenceWithEngine(
+        engine,
+        rgba,
+        data.width,
+        data.height,
+        fullRgba,
+        fullWidth,
+        fullHeight,
+        qualityMode
+      );
       post(
         {
           type: 'result',
           ...result,
           elapsedMs: Math.round(performance.now() - startTime),
         },
-        [result.previewRgbaBuffer, result.maskBuffer]
+        [result.rgbaBuffer]
       );
     } catch (inferErr) {
       if (engine.modelId === BIREFNET_MODEL) {
@@ -512,7 +549,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           engine,
           rgba,
           data.width,
-          data.height
+          data.height,
+          fullRgba,
+          fullWidth,
+          fullHeight,
+          qualityMode
         );
         post(
           {
@@ -520,7 +561,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             ...fallbackResult,
             elapsedMs: Math.round(performance.now() - fallbackStart),
           },
-          [fallbackResult.previewRgbaBuffer, fallbackResult.maskBuffer]
+          [fallbackResult.rgbaBuffer]
         );
       } else {
         throw inferErr;

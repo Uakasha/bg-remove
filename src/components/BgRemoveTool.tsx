@@ -15,12 +15,9 @@ import {
   type BgRemoveWorkerResponse,
   GRADIENT_BACKGROUNDS,
   type LoadedImageMeta,
+  type QualityMode,
   SOLID_BACKGROUNDS,
 } from '../types/studio';
-import {
-  applyAlphaMattingAndDecontaminate,
-  resizeMaskBilinear,
-} from '../utils/alphaMatting';
 import {
   canvasToBlob,
   compositeCutoutOnBackground,
@@ -60,9 +57,15 @@ function getBenchOverrides() {
   return { dtype, size, numThreads, simd };
 }
 
-function getDefaultInferenceLongSide(backend: 'webgpu' | 'wasm' | ''): number {
+function getDefaultInferenceLongSide(
+  backend: 'webgpu' | 'wasm' | '',
+  qualityMode: QualityMode
+): number {
   const { size } = getBenchOverrides();
   if (size && Number.isFinite(size) && size >= 256) return size;
+  if (qualityMode === 'hd') {
+    return backend === 'webgpu' ? 1024 : 768;
+  }
   return backend === 'webgpu' ? 640 : 512;
 }
 
@@ -109,6 +112,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const [preloadProgress, setPreloadProgress] = useState(0);
   const [preloadDetail, setPreloadDetail] = useState<string | null>(null);
 
+  const [qualityMode, setQualityMode] = useState<QualityMode>('hd');
   const [selectedBg, setSelectedBg] = useState<BackgroundOption>(TRANSPARENT_BG);
   const [customBgUrl, setCustomBgUrl] = useState<string | null>(null);
   const [customSolidColor, setCustomSolidColor] = useState('#2563EB');
@@ -116,13 +120,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const [isDownloading, setIsDownloading] = useState(false);
 
   const workerRef = useRef<Worker | null>(null);
-  const previewCutoutCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fullResCutoutRef = useRef<HTMLCanvasElement | null>(null);
-  const rawMaskRef = useRef<{
-    mask: Uint8ClampedArray;
-    width: number;
-    height: number;
-  } | null>(null);
   const sourceImgRef = useRef<HTMLImageElement | null>(null);
 
   const sourceObjectUrlRef = useRef<string | null>(null);
@@ -137,6 +135,8 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   preloadStatusRef.current = preloadStatus;
   const backendUsedRef = useRef<'webgpu' | 'wasm' | ''>('');
   backendUsedRef.current = backendUsed;
+  const qualityModeRef = useRef<QualityMode>('hd');
+  qualityModeRef.current = qualityMode;
   const selectedBgRef = useRef<BackgroundOption>(TRANSPARENT_BG);
   selectedBgRef.current = selectedBg;
   const customBgUrlRef = useRef<string | null>(null);
@@ -150,7 +150,12 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const isRecoveringRef = useRef<boolean>(false);
   const preloadWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dispatchRef = useRef<
-    (img: HTMLImageElement, resetWorker?: boolean, cacheBust?: boolean) => void
+    (
+      img: HTMLImageElement,
+      resetWorker?: boolean,
+      cacheBust?: boolean,
+      modeOverride?: QualityMode
+    ) => void
   >(() => {});
   const startPreloadRef = useRef<
     (forceResetWorker?: boolean, cacheBust?: boolean) => void
@@ -172,13 +177,15 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
   const updateLivePreview = useCallback(
     async (bg: BackgroundOption, bgImgUrl: string | null) => {
-      const cutout = previewCutoutCanvasRef.current;
+      const cutout = fullResCutoutRef.current;
       if (!cutout) return;
       try {
-        const previewCanvas =
-          bg.type === 'transparent'
-            ? cutout
-            : await compositeCutoutOnBackground(cutout, bg, bgImgUrl, 1200);
+        const previewCanvas = await compositeCutoutOnBackground(
+          cutout,
+          bg,
+          bgImgUrl,
+          1200
+        );
         const blob = await canvasToBlob(previewCanvas, 'image/png', 100);
         const nextUrl = URL.createObjectURL(blob);
         revokeUrl(previewObjectUrlRef);
@@ -292,27 +299,17 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           }
           const tCanvasStart = performance.now();
           const outCanvas = document.createElement('canvas');
-          outCanvas.width = msg.previewWidth;
-          outCanvas.height = msg.previewHeight;
+          outCanvas.width = msg.width;
+          outCanvas.height = msg.height;
           const ctx = outCanvas.getContext('2d');
           if (!ctx) {
             setStatus('error');
             setErrorMsg('Result canvas tayyar nahi ho saka.');
             return;
           }
-          const clamped = new Uint8ClampedArray(msg.previewRgbaBuffer);
-          ctx.putImageData(
-            new ImageData(clamped, msg.previewWidth, msg.previewHeight),
-            0,
-            0
-          );
-          previewCutoutCanvasRef.current = outCanvas;
-          rawMaskRef.current = {
-            mask: new Uint8ClampedArray(msg.maskBuffer),
-            width: msg.maskWidth,
-            height: msg.maskHeight,
-          };
-          fullResCutoutRef.current = null;
+          const clamped = new Uint8ClampedArray(msg.rgbaBuffer);
+          ctx.putImageData(new ImageData(clamped, msg.width, msg.height), 0, 0);
+          fullResCutoutRef.current = outCanvas;
 
           setPreloadStatus('ready');
           setPreloadProgress(100);
@@ -473,14 +470,20 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       skipNextBgEffectRef.current = false;
       return;
     }
-    if (status === 'done' && previewCutoutCanvasRef.current) {
+    if (status === 'done' && fullResCutoutRef.current) {
       void updateLivePreview(selectedBg, customBgUrl);
     }
   }, [selectedBg, customBgUrl, status, updateLivePreview]);
 
   const dispatchRemovalToWorker = useCallback(
-    (img: HTMLImageElement, resetWorker = false, cacheBust = false) => {
+    (
+      img: HTMLImageElement,
+      resetWorker = false,
+      cacheBust = false,
+      modeOverride?: QualityMode
+    ) => {
       try {
+        const mode = modeOverride ?? qualityModeRef.current;
         const isReadyNow =
           preloadStatusRef.current === 'ready' && !resetWorker && !cacheBust;
         wasPreloadedOnSelectRef.current = isReadyNow;
@@ -489,7 +492,9 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         setProgress(isReadyNow ? 25 : Math.max(5, preloadProgress));
         setStatusText(
           isReadyNow
-            ? 'AI background remove kar raha hai...'
+            ? mode === 'hd'
+              ? 'HD Quality mein background remove ho raha hai...'
+              : 'AI background remove kar raha hai...'
             : 'AI model tayyar ho raha hai, photo khud process hogi...'
         );
         setErrorMsg(null);
@@ -506,27 +511,45 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         }
 
         const tExtract0 = performance.now();
-        const maxLongSide = getDefaultInferenceLongSide(backendUsedRef.current);
+        const maxLongSide = getDefaultInferenceLongSide(backendUsedRef.current, mode);
         const smallImgData = extractImageData(img, maxLongSide);
+        const isSameAsFull =
+          smallImgData.width === img.naturalWidth &&
+          smallImgData.height === img.naturalHeight;
+        const fullImgData = isSameAsFull ? smallImgData : extractImageData(img);
         extractSmallMsRef.current = Math.round(performance.now() - tExtract0);
 
         const { dtype, numThreads, simd } = getBenchOverrides();
         const worker = ensureWorker(cacheBust);
 
-        const transferableBuffer = smallImgData.data.buffer.slice(
+        const smallBuffer = smallImgData.data.buffer.slice(
           smallImgData.data.byteOffset,
           smallImgData.data.byteOffset + smallImgData.data.byteLength
         ) as ArrayBuffer;
 
+        const transferList: Transferable[] = [smallBuffer];
+        let fullBuffer: ArrayBuffer | undefined;
+        if (!isSameAsFull) {
+          fullBuffer = fullImgData.data.buffer.slice(
+            fullImgData.data.byteOffset,
+            fullImgData.data.byteOffset + fullImgData.data.byteLength
+          ) as ArrayBuffer;
+          transferList.push(fullBuffer);
+        }
+
         worker.postMessage(
           {
             type: 'remove-bg',
-            rgbaBuffer: transferableBuffer,
+            rgbaBuffer: smallBuffer,
             width: smallImgData.width,
             height: smallImgData.height,
+            fullRgbaBuffer: fullBuffer,
+            fullWidth: fullImgData.width,
+            fullHeight: fullImgData.height,
+            qualityMode: mode,
             bench: { dtype, numThreads, simd },
           },
-          [transferableBuffer]
+          transferList
         );
       } catch (err) {
         if (!workerRetryAttemptedRef.current) {
@@ -542,6 +565,19 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   );
   dispatchRef.current = dispatchRemovalToWorker;
 
+  const handleQualityModeChange = useCallback(
+    (nextMode: QualityMode) => {
+      if (nextMode === qualityModeRef.current) return;
+      setQualityMode(nextMode);
+      qualityModeRef.current = nextMode;
+      if (sourceImgRef.current && statusRef.current === 'done') {
+        photoSelectedAtRef.current = performance.now();
+        dispatchRemovalToWorker(sourceImgRef.current, false, false, nextMode);
+      }
+    },
+    [dispatchRemovalToWorker]
+  );
+
   const handleFileSelected = useCallback(
     async (file: File) => {
       photoSelectedAtRef.current = performance.now();
@@ -553,9 +589,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         revokeUrl(previewObjectUrlRef);
         sourceObjectUrlRef.current = objectUrl;
         sourceImgRef.current = img;
-        previewCutoutCanvasRef.current = null;
         fullResCutoutRef.current = null;
-        rawMaskRef.current = null;
         setPreviewAfterUrl(null);
         setSelectedBg(TRANSPARENT_BG);
 
@@ -571,7 +605,8 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         dispatchRemovalToWorker(
           img,
           preloadStatusRef.current === 'error',
-          preloadStatusRef.current === 'error'
+          preloadStatusRef.current === 'error',
+          qualityModeRef.current
         );
       } catch {
         setErrorMsg('Yeh photo khol nahi saki. Koi doosri JPG/PNG/WEBP file chunein.');
@@ -590,70 +625,11 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     setSelectedBg({ id: 'custom', label: 'Custom Photo', type: 'custom', customUrl: url });
   };
 
-  const getOrBuildFullResCutout = useCallback((): HTMLCanvasElement | null => {
-    if (fullResCutoutRef.current) return fullResCutoutRef.current;
-    const sourceImg = sourceImgRef.current;
-    const rawMask = rawMaskRef.current;
-    const previewCutout = previewCutoutCanvasRef.current;
-
-    if (!sourceImg || !rawMask) return previewCutout;
-
-    const fullW = sourceImg.naturalWidth;
-    const fullH = sourceImg.naturalHeight;
-
-    // If original photo is already <= inference resolution, reuse preview cutout directly
-    if (
-      previewCutout &&
-      previewCutout.width === fullW &&
-      previewCutout.height === fullH
-    ) {
-      fullResCutoutRef.current = previewCutout;
-      return previewCutout;
-    }
-
-    const fullImgData = extractImageData(sourceImg);
-    const fullMask = resizeMaskBilinear(
-      rawMask.mask,
-      rawMask.width,
-      rawMask.height,
-      fullW,
-      fullH
-    );
-    const fullMattedRgba = applyAlphaMattingAndDecontaminate(
-      fullImgData.data,
-      fullMask,
-      fullW,
-      fullH,
-      {
-        lowThreshold: 14,
-        highThreshold: 244,
-        featherPasses: 1,
-        decontaminateStrength: 0.85,
-      }
-    );
-
-    const fullCanvas = document.createElement('canvas');
-    fullCanvas.width = fullW;
-    fullCanvas.height = fullH;
-    const ctx = fullCanvas.getContext('2d');
-    if (!ctx) return previewCutout;
-
-    const outClamped = new Uint8ClampedArray(fullMattedRgba.length);
-    outClamped.set(fullMattedRgba);
-    ctx.putImageData(new ImageData(outClamped, fullW, fullH), 0, 0);
-    fullResCutoutRef.current = fullCanvas;
-    return fullCanvas;
-  }, []);
-
   const handleDownload = async () => {
-    if (!imageMeta) return;
+    const fullCutout = fullResCutoutRef.current;
+    if (!imageMeta || !fullCutout) return;
     try {
       setIsDownloading(true);
-      // Let button UI paint loading label cleanly before heavy full-res matting
-      await new Promise((r) => setTimeout(r, 16));
-      const fullCutout = getOrBuildFullResCutout();
-      if (!fullCutout) return;
-
       const fullCanvas = await compositeCutoutOnBackground(
         fullCutout,
         selectedBg,
@@ -676,9 +652,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     revokeUrl(sourceObjectUrlRef);
     revokeUrl(previewObjectUrlRef);
     sourceImgRef.current = null;
-    previewCutoutCanvasRef.current = null;
     fullResCutoutRef.current = null;
-    rawMaskRef.current = null;
     setImageMeta(null);
     setPreviewAfterUrl(null);
     setStatus('idle');
@@ -688,6 +662,40 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     setErrorDetail(null);
     setSelectedBg(TRANSPARENT_BG);
   };
+
+  const renderQualityToggle = () => (
+    <div
+      role="group"
+      aria-label="Quality mode"
+      data-testid="quality-toggle"
+      className="inline-flex items-center p-0.5 rounded-full bg-slate-100 border border-slate-200/90 text-xs font-semibold"
+    >
+      <button
+        type="button"
+        aria-pressed={qualityMode === 'hd'}
+        onClick={() => handleQualityModeChange('hd')}
+        className={`px-3 py-1 rounded-full transition-all cursor-pointer whitespace-nowrap ${
+          qualityMode === 'hd'
+            ? 'bg-white text-blue-700 shadow-2xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        HD Quality
+      </button>
+      <button
+        type="button"
+        aria-pressed={qualityMode === 'fast'}
+        onClick={() => handleQualityModeChange('fast')}
+        className={`px-3 py-1 rounded-full transition-all cursor-pointer whitespace-nowrap ${
+          qualityMode === 'fast'
+            ? 'bg-white text-blue-700 shadow-2xs'
+            : 'text-slate-600 hover:text-slate-900'
+        }`}
+      >
+        Tez
+      </button>
+    </div>
+  );
 
   const renderPreloadStatusPill = () => {
     if (preloadStatus === 'ready') {
@@ -734,9 +742,14 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         onFileSelected={handleFileSelected}
         title="Photo Upload Karo"
         subtitle="Drag & drop karein, gallery se chunein, ya Ctrl+V se paste karein"
-        accentNote="JPG · PNG · WEBP · Full-resolution PNG · Free & No Watermark"
+        accentNote="JPG · PNG · WEBP · Full-resolution HD PNG · Free & No Watermark"
         enablePaste={isActive}
-        statusBanner={renderPreloadStatusPill()}
+        statusBanner={
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {renderPreloadStatusPill()}
+            {renderQualityToggle()}
+          </div>
+        }
       />
     );
   }
@@ -896,13 +909,16 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
           {/* Right: Background picker + Download */}
           <div className="lg:col-span-5 rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 shadow-[0_1px_3px_rgba(15,23,42,0.04),0_12px_32px_-16px_rgba(15,23,42,0.1)] space-y-6">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 font-display">
-                Background Chunein
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Live preview dekhein aur full-resolution PNG download karein
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-slate-900 font-display">
+                  Background Chunein
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Live preview dekhein aur full-resolution PNG download karein
+                </p>
+              </div>
+              {renderQualityToggle()}
             </div>
 
             {/* Transparent */}
