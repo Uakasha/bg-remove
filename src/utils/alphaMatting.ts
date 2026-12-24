@@ -376,7 +376,7 @@ export function applyAlphaMattingAndDecontaminate(
   const count = width * height;
   const out = new Uint8ClampedArray(sourceRgba);
 
-  // Step 1: smoothstep contrast curve or legacy thresholding if explicitly requested
+  // Step 1: gentler alpha curve (0.02 / 0.98) so jacket interior holes don't get eaten
   const alpha = new Uint8ClampedArray(count);
   if (options.lowThreshold !== undefined || options.highThreshold !== undefined) {
     const lThresh = options.lowThreshold ?? 20;
@@ -395,14 +395,76 @@ export function applyAlphaMattingAndDecontaminate(
   } else {
     for (let i = 0; i < count; i++) {
       const aNorm = rawAlpha[i] / 255;
-      if (aNorm <= 0.06) {
+      if (aNorm <= 0.02) {
         alpha[i] = 0;
-      } else if (aNorm >= 0.94) {
+      } else if (aNorm >= 0.98) {
         alpha[i] = 255;
       } else {
-        const x = (aNorm - 0.06) / (0.94 - 0.06);
+        const x = (aNorm - 0.02) / (0.98 - 0.02);
         const smooth = x * x * (3 - 2 * x);
         alpha[i] = (smooth * 255 + 0.5) | 0;
+      }
+    }
+  }
+
+  // Step 1.2: Hole-fill — fill internal low-alpha regions NOT connected to image borders
+  if (options.lowThreshold === undefined && options.highThreshold === undefined) {
+    const visitedHoles = new Uint8Array(count);
+    const holeQueue = new Int32Array(count);
+    let hHead = 0;
+    let hTail = 0;
+
+    // Push all border pixels with alpha < 200 into queue (boundary flood)
+    for (let x = 0; x < width; x++) {
+      const topIdx = x;
+      const botIdx = (height - 1) * width + x;
+      if (alpha[topIdx] < 200 && visitedHoles[topIdx] === 0) {
+        visitedHoles[topIdx] = 1;
+        holeQueue[hTail++] = topIdx;
+      }
+      if (alpha[botIdx] < 200 && visitedHoles[botIdx] === 0) {
+        visitedHoles[botIdx] = 1;
+        holeQueue[hTail++] = botIdx;
+      }
+    }
+    for (let y = 0; y < height; y++) {
+      const leftIdx = y * width;
+      const rightIdx = y * width + (width - 1);
+      if (alpha[leftIdx] < 200 && visitedHoles[leftIdx] === 0) {
+        visitedHoles[leftIdx] = 1;
+        holeQueue[hTail++] = leftIdx;
+      }
+      if (alpha[rightIdx] < 200 && visitedHoles[rightIdx] === 0) {
+        visitedHoles[rightIdx] = 1;
+        holeQueue[hTail++] = rightIdx;
+      }
+    }
+
+    while (hHead < hTail) {
+      const curr = holeQueue[hHead++];
+      const cx = curr % width;
+      const cy = (curr / width) | 0;
+
+      const neighbors = [
+        cx > 0 ? curr - 1 : -1,
+        cx + 1 < width ? curr + 1 : -1,
+        cy > 0 ? curr - width : -1,
+        cy + 1 < height ? curr + width : -1,
+      ];
+
+      for (let n = 0; n < 4; n++) {
+        const idx = neighbors[n];
+        if (idx !== -1 && visitedHoles[idx] === 0 && alpha[idx] < 200) {
+          visitedHoles[idx] = 1;
+          holeQueue[hTail++] = idx;
+        }
+      }
+    }
+
+    // Any pixel with alpha < 200 NOT reached by border flood is an internal enclosed hole -> fill it to opaque!
+    for (let i = 0; i < count; i++) {
+      if (alpha[i] < 200 && visitedHoles[i] === 0) {
+        alpha[i] = 255;
       }
     }
   }

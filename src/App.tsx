@@ -78,7 +78,7 @@ export default function App() {
               <p className="mt-2.5 inline-flex items-start sm:items-center justify-center gap-1.5 text-xs sm:text-sm text-slate-600 leading-relaxed max-w-2xl lg:max-w-none">
                 <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0 mt-0.5 sm:mt-0" aria-hidden="true" />
                 <span>
-                  Aap ki photo aap ke mobile/browser mein hi process hoti hai, server par upload nahi hoti.
+                  Photo background remove karne ke liye secure server par jati hai, process ke baad save nahi hoti.
                 </span>
               </p>
 
@@ -167,10 +167,10 @@ export default function App() {
               <div className="space-y-2">
                 <p className="text-sm font-bold text-blue-600 tabular-nums">02.</p>
                 <h3 className="text-base font-bold text-slate-900 font-display">
-                  Browser Mein Hi Process
+                  Fast Cloudflare AI Processing
                 </h3>
                 <p className="text-sm text-slate-600 leading-relaxed">
-                  AI background removal aur 4K upscaling dono aap ke device mein hotay hain — koi login nahi, koi server upload nahi.
+                  Cloudflare AI AI-powered engine se foran background remove karta hai — agar server busy ho to browser backup engine automatically kaam karta hai.
                 </p>
               </div>
               <div className="space-y-2">
@@ -191,7 +191,7 @@ export default function App() {
         <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <p className="font-semibold text-slate-700">BG Remove</p>
           <p>
-            Aap ki photo aap ke mobile/browser mein hi process hoti hai, server par upload nahi hoti.
+            Photo background remove karne ke liye secure server par jati hai, process ke baad save nahi hoti.
           </p>
         </div>
       </footer>

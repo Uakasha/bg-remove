@@ -662,6 +662,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       cacheBust = false,
       modeOverride?: QualityMode
     ) => {
+      // Browser worker fallback path (when server fails)
       try {
         const mode = modeOverride ?? qualityModeRef.current;
         const mustForceOrmbg = forceOrmbgRef.current || isMobileOrSlowDevice();
@@ -684,7 +685,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
               : 'AI background remove kar raha hai...'
             : watchdogFallbackUsedRef.current
               ? SWITCHING_STATUS_TEXT
-              : 'AI model tayyar ho raha hai, photo khud process hogi...'
+              : 'Server busy hai — browser AI model tayyar ho raha hai...'
         );
         setErrorMsg(null);
         setErrorDetail(null);
@@ -707,9 +708,10 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         }
 
         const tExtract0 = performance.now();
-        const effectiveBackend = mustForceOrmbg ? 'wasm' : backendUsedRef.current;
-        const maxLongSide = getDefaultInferenceLongSide(effectiveBackend, mode);
-        const smallImgData = extractImageData(img, maxLongSide);
+        // Downscale large photos for fallback inference to max 1280 long side (448px mobile)
+        const isMobileDevice = isMobileOrSlowDevice();
+        const maxLong = isMobileDevice ? 448 : 1280;
+        const smallImgData = extractImageData(img, maxLong);
         const isSameAsFull =
           smallImgData.width === img.naturalWidth &&
           smallImgData.height === img.naturalHeight;
@@ -744,7 +746,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             fullWidth: fullImgData.width,
             fullHeight: fullImgData.height,
             qualityMode: mode,
-            forceModel: forceModelRef.current ?? undefined,
+            forceModel: forceModelRef.current ?? 'modnet',
             forceOrmbg: mustForceOrmbg,
             bench: { dtype, numThreads, simd },
           },
@@ -780,48 +782,113 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   const handleFileSelected = useCallback(
     async (file: File) => {
       photoSelectedAtRef.current = performance.now();
-      try {
-        const objectUrl = URL.createObjectURL(file);
-        const img = await loadImageElement(objectUrl);
+      setStatus('processing');
+      setProgress(15);
+      setStatusText('Server par background remove ho raha hai...');
+      setErrorMsg(null);
+      setErrorDetail(null);
 
-        revokeUrl(sourceObjectUrlRef);
-        revokeUrl(previewObjectUrlRef);
-        sourceObjectUrlRef.current = objectUrl;
+      const tStart = performance.now();
+
+      try {
+        let uploadFile = file;
+        const maxLong = Math.max(file.size, 0);
+
+        // Pre-flight downscale/re-encode if >1920 or >2.5MB
+        const tempObjUrl = URL.createObjectURL(file);
+        const img = await loadImageElement(tempObjUrl);
+        URL.revokeObjectURL(tempObjUrl);
+
         sourceImgRef.current = img;
-        fullResCutoutRef.current = null;
-        setPreviewAfterUrl(null);
-        setSelectedBg(TRANSPARENT_BG);
+        const natW = img.naturalWidth;
+        const natH = img.naturalHeight;
 
         const meta: LoadedImageMeta = {
           name: file.name || 'photo.png',
           sizeBytes: file.size,
-          width: img.naturalWidth,
-          height: img.naturalHeight,
+          width: natW,
+          height: natH,
           mimeType: file.type || 'image/png',
-          objectUrl,
+          objectUrl: URL.createObjectURL(file),
         };
         setImageMeta(meta);
 
-        const wasPreloadError = preloadStatusRef.current === 'error';
-        if (wasPreloadError) {
-          forceModelRef.current = 'modnet';
-          autoRetryCountRef.current = 0;
-          workerRetryAttemptedRef.current = false;
-          inCriticalPhaseRef.current = false;
+        if (Math.max(natW, natH) > 1920 || file.size > 2.5 * 1024 * 1024) {
+          const scale = 1920 / Math.max(natW, natH);
+          const reqW = Math.max(1, Math.round(natW * scale));
+          const reqH = Math.max(1, Math.round(natH * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = reqW;
+          canvas.height = reqH;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, reqW, reqH);
+            const blob = await new Promise<Blob | null>((resolve) =>
+              canvas.toBlob(resolve, 'image/jpeg', 0.92)
+            );
+            if (blob) {
+              uploadFile = new File([blob], file.name.replace(/\.[^/.]+$/, '') + '.jpg', {
+                type: 'image/jpeg',
+              });
+            }
+          }
         }
 
-        dispatchRemovalToWorker(
-          img,
-          wasPreloadError,
-          wasPreloadError,
-          qualityModeRef.current
-        );
-      } catch {
-        setErrorMsg('Yeh photo khol nahi saki. Koi doosri JPG/PNG/WEBP file chunein.');
-        setStatus('error');
+        // Call /api/remove with 25s timeout
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 25000);
+
+        setProgress(45);
+        const res = await fetch('/api/remove', {
+          method: 'POST',
+          body: uploadFile,
+          headers: {
+            'Content-Type': uploadFile.type || 'image/jpeg',
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+
+        if (!res.ok) {
+          throw new Error(`Server returned status ${res.status}`);
+        }
+
+        const resultBlob = await res.blob();
+        const resultImgUrl = URL.createObjectURL(resultBlob);
+        const resultImg = await loadImageElement(resultImgUrl);
+        URL.revokeObjectURL(resultImgUrl);
+
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = natW;
+        outCanvas.height = natH;
+        const ctx = outCanvas.getContext('2d');
+        if (!ctx) throw new Error('Canvas context unavailable');
+        ctx.drawImage(resultImg, 0, 0, natW, natH);
+        fullResCutoutRef.current = outCanvas;
+
+        const tElapsed = Math.round(performance.now() - tStart);
+        setElapsedMs(tElapsed);
+        setModelUsed('Cloudflare AI');
+        setBackendUsed('webgpu');
+        setProgress(100);
+        setStatusText('Tayyar hai!');
+
+        await updateLivePreview(selectedBgRef.current, customBgUrlRef.current);
+        skipNextBgEffectRef.current = true;
+        setStatus('done');
+      } catch (err) {
+        console.warn('Server background removal failed, falling back to browser worker:', err);
+        // Fallback to browser worker engine
+        if (sourceImgRef.current) {
+          dispatchRemovalToWorker(sourceImgRef.current, true, true, qualityModeRef.current);
+        } else {
+          setStatus('error');
+          setErrorMsg('Background remove karne mein masla aaya. Dobara koshish karein.');
+          setErrorDetail(err instanceof Error ? err.message : String(err));
+        }
       }
     },
-    [dispatchRemovalToWorker]
+    [dispatchRemovalToWorker, updateLivePreview]
   );
 
   const handleCustomBgFile = (file: File | null | undefined) => {
@@ -906,54 +973,13 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   );
 
   const renderPreloadStatusPill = () => {
-    if (preloadStatus === 'ready') {
-      return (
-        <div
-          data-testid="ai-status-pill"
-          data-model={modelUsed || undefined}
-          className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-50 border border-emerald-200/90 text-emerald-800 text-xs sm:text-sm font-semibold"
-        >
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
-          <span>
-            AI Tayyar Hai ✓{modelUsed ? ` (${modelUsed})` : ''} Ab Photo Chunein
-          </span>
-        </div>
-      );
-    }
-
-    if (preloadStatus === 'error') {
-      return (
-        <button
-          type="button"
-          data-testid="ai-status-pill"
-          onClick={() => {
-            forceModelRef.current = 'modnet';
-            autoRetryCountRef.current = 0;
-            inCriticalPhaseRef.current = false;
-            startPreload(true, true);
-          }}
-          title={preloadDetail ?? undefined}
-          className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-rose-50 border border-rose-200 text-rose-800 text-xs sm:text-sm font-semibold hover:bg-rose-100/70 transition-colors cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5 text-rose-600 shrink-0" aria-hidden="true" />
-          <span>AI Model Load Nahi Hua — Dobara Try Karein</span>
-        </button>
-      );
-    }
-
     return (
       <div
         data-testid="ai-status-pill"
-        className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-blue-50 border border-blue-200/90 text-blue-800 text-xs sm:text-sm font-semibold tabular-nums"
+        className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-50 border border-emerald-200/90 text-emerald-800 text-xs sm:text-sm font-semibold"
       >
-        <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" aria-hidden="true" />
-        <span>
-          {preloadStatusText
-            ? preloadProgress > 2
-              ? `${preloadStatusText} ${preloadProgress}%`
-              : preloadStatusText
-            : `AI Model Load Ho Raha Hai… ${preloadProgress}%`}
-        </span>
+        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+        <span>AI Tayyar Hai ✓ Ab Photo Chunein</span>
       </div>
     );
   };

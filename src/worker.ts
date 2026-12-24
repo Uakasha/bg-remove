@@ -7,6 +7,15 @@ export interface Env {
   ASSETS: {
     fetch: (request: Request | string) => Promise<Response>;
   };
+  IMAGES?: {
+    input(body: unknown): {
+      transform(options: { segment: 'foreground' }): {
+        output(options: { format: string }): Promise<{
+          response(): Promise<Response>;
+        }>;
+      };
+    };
+  };
 }
 
 const HF_UPSTREAM = 'https://huggingface.co';
@@ -27,14 +36,77 @@ export default {
         status: 204,
         headers: {
           'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+          'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
           'Access-Control-Allow-Headers': '*',
           'Access-Control-Max-Age': '86400',
         },
       });
     }
 
-    // 2. Proxied AI model weights & ONNX wasm runtimes
+    // 2. /api/health
+    if (url.pathname === '/api/health') {
+      return Response.json(
+        { ok: true, images: Boolean(env.IMAGES) },
+        {
+          headers: {
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'no-store',
+          },
+        }
+      );
+    }
+
+    // 3. /api/remove (Cloudflare Images background removal)
+    if (url.pathname === '/api/remove') {
+      if (request.method !== 'POST') {
+        return Response.json({ error: 'Method not allowed' }, { status: 405 });
+      }
+      if (!env.IMAGES) {
+        return Response.json(
+          { error: 'Cloudflare Images binding (IMAGES) is not configured' },
+          { status: 501 }
+        );
+      }
+
+      try {
+        const contentLength = Number(request.headers.get('content-length') || 0);
+        if (contentLength > 12 * 1024 * 1024) {
+          return Response.json(
+            { error: 'File size exceeds 12MB limit' },
+            { status: 413 }
+          );
+        }
+
+        const result = await env.IMAGES.input(request.body).transform({ segment: 'foreground' }).output({ format: 'image/png' });
+        const cfResponse = await result.response();
+
+        const headers = new Headers(cfResponse.headers);
+        headers.set('Access-Control-Allow-Origin', '*');
+        headers.set('Cache-Control', 'no-store');
+
+        return new Response(cfResponse.body, {
+          status: cfResponse.status,
+          statusText: cfResponse.statusText,
+          headers,
+        });
+      } catch (err) {
+        return Response.json(
+          {
+            error: 'Cloudflare Images background removal failed',
+            detail: err instanceof Error ? err.message : String(err),
+          },
+          {
+            status: 502,
+            headers: {
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': 'no-store',
+            },
+          }
+        );
+      }
+    }
+
+    // 4. Proxied AI model weights & ONNX wasm runtimes
     if (url.pathname.startsWith('/hf/') || url.pathname.startsWith('/ort/')) {
       const isHf = url.pathname.startsWith('/hf/');
       const targetUrl = isHf
@@ -112,7 +184,7 @@ export default {
       }
     }
 
-    // 3. Fallback to Cloudflare Workers static assets binding (dist/ SPA)
+    // 5. Fallback to Cloudflare Workers static assets binding (dist/ SPA)
     return env.ASSETS.fetch(request);
   },
 };
