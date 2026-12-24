@@ -9,11 +9,13 @@ import {
   applyAlphaMattingAndDecontaminate,
   upsampleAndRefineMaskGuided,
 } from '../utils/alphaMatting';
+import { isMobileOrSlowDevice } from '../utils/deviceDetection';
 import type { BgRemoveWorkerResponse, QualityMode } from '../types/studio';
 
 const BIREFNET_MODEL = 'onnx-community/BiRefNet_lite-ONNX';
 const ORMBG_MODEL = 'onnx-community/ormbg-ONNX';
 const ORT_WEB_CDN_VERSION = '1.31.0-dev.20260914-8d85527a0';
+const MAX_LOADING_PROGRESS = 90;
 
 type BenchOptions = {
   dtype?: string;
@@ -22,7 +24,7 @@ type BenchOptions = {
 };
 
 type WorkerRequest =
-  | { type: 'preload'; bench?: BenchOptions }
+  | { type: 'preload'; forceOrmbg?: boolean; bench?: BenchOptions }
   | {
       type: 'remove-bg';
       rgbaBuffer: ArrayBuffer;
@@ -32,6 +34,7 @@ type WorkerRequest =
       fullWidth?: number;
       fullHeight?: number;
       qualityMode?: QualityMode;
+      forceOrmbg?: boolean;
       bench?: BenchOptions;
     };
 
@@ -75,51 +78,66 @@ async function detectWebGPU(timeoutMs = 1500): Promise<boolean> {
 
 function makeProgressTracker(modelLabel: string) {
   const fileProgress = new Map<string, { loaded: number; total: number }>();
+  let maxPct = 2;
+
+  const emit = (pct: number, statusText: string) => {
+    const clamped = Math.min(MAX_LOADING_PROGRESS, Math.max(2, Math.round(pct)));
+    maxPct = Math.max(maxPct, clamped);
+    post({
+      type: 'progress',
+      progress: maxPct,
+      statusText,
+      modelName: modelLabel,
+      stage: 'loading',
+    });
+  };
 
   return (info: Record<string, unknown>) => {
     const status = String(info.status ?? '');
-    if (status === 'progress' || status === 'download') {
-      const file = String(info.file ?? 'model');
+    const file = String(info.file ?? 'model');
+
+    if (status === 'progress' || status === 'download' || status === 'done') {
       const loaded = Number(info.loaded ?? 0);
       const total = Number(info.total ?? 0);
-      if (total > 0) {
-        fileProgress.set(file, { loaded, total });
+
+      if (status === 'done') {
+        const existing = fileProgress.get(file);
+        if (existing && existing.total > 0) {
+          fileProgress.set(file, { loaded: existing.total, total: existing.total });
+        } else if (total > 0) {
+          fileProgress.set(file, { loaded: total, total });
+        }
+      } else if (total > 0) {
+        fileProgress.set(file, { loaded: Math.min(loaded, total), total });
       }
+
       let sumLoaded = 0;
       let sumTotal = 0;
       for (const entry of fileProgress.values()) {
         sumLoaded += entry.loaded;
         sumTotal += entry.total;
       }
-      const rawPct =
-        sumTotal > 0
-          ? Math.min(100, Math.max(0, (sumLoaded / sumTotal) * 100))
-          : Math.min(100, Math.max(0, Number(info.progress ?? 5)));
-      const pct = Math.min(92, Math.max(5, Math.round(5 + rawPct * 0.87)));
 
-      post({
-        type: 'progress',
-        progress: pct,
-        statusText: `${modelLabel} load ho raha hai...`,
-        modelName: modelLabel,
-        stage: 'loading',
-      });
+      let pct: number;
+      if (sumTotal >= 100_000) {
+        // Real ONNX weight bytes: map 0..100% of bytes strictly into 5%..90%
+        const byteRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
+        pct = 5 + byteRatio * 85;
+      } else if (sumTotal > 0) {
+        // Small JSON/preprocessor metadata before main model weights start
+        const metaRatio = Math.min(1, Math.max(0, sumLoaded / sumTotal));
+        pct = 2 + metaRatio * 3;
+      } else {
+        const fallbackRaw = Math.min(100, Math.max(0, Number(info.progress ?? 0)));
+        pct = 2 + fallbackRaw * 0.08;
+      }
+
+      emit(pct, `${modelLabel} load ho raha hai...`);
     } else if (status === 'initiate') {
-      post({
-        type: 'progress',
-        progress: 5,
-        statusText: `${modelLabel} tayyar ho raha hai...`,
-        modelName: modelLabel,
-        stage: 'loading',
-      });
+      emit(2, `${modelLabel} tayyar ho raha hai...`);
     } else if (status === 'ready') {
-      post({
-        type: 'progress',
-        progress: 94,
-        statusText: `${modelLabel} warm up ho raha hai...`,
-        modelName: modelLabel,
-        stage: 'loading',
-      });
+      // File cache ready; cap at 90% until full ONNX session + warmup finish
+      emit(Math.max(maxPct, MAX_LOADING_PROGRESS), `${modelLabel} warm up ho raha hai...`);
     }
   };
 }
@@ -225,7 +243,7 @@ async function loadSpecificModel(
 
   post({
     type: 'progress',
-    progress: 96,
+    progress: MAX_LOADING_PROGRESS,
     statusText: `${label} warm up ho raha hai...`,
     modelName: label,
     stage: 'loading',
@@ -235,18 +253,28 @@ async function loadSpecificModel(
   return engine;
 }
 
-async function getEngine(bench?: BenchOptions): Promise<LoadedEngine> {
-  if (cachedEngine) return cachedEngine;
+async function getEngine(
+  bench?: BenchOptions,
+  forceOrmbg = false
+): Promise<LoadedEngine> {
+  const mustUseOrmbg = Boolean(forceOrmbg) || isMobileOrSlowDevice();
+
+  if (cachedEngine) {
+    if (!mustUseOrmbg || cachedEngine.modelId === ORMBG_MODEL) {
+      return cachedEngine;
+    }
+    cachedEngine = null;
+  }
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
-    const hasWebGPU = await detectWebGPU(1500);
+    const hasWebGPU = mustUseOrmbg ? false : await detectWebGPU(1500);
 
-    if (hasWebGPU) {
+    if (hasWebGPU && !mustUseOrmbg) {
       try {
         post({
           type: 'progress',
-          progress: 3,
+          progress: 2,
           statusText: 'BiRefNet Lite load ho raha hai...',
           modelName: 'BiRefNet Lite',
           stage: 'loading',
@@ -264,8 +292,8 @@ async function getEngine(bench?: BenchOptions): Promise<LoadedEngine> {
         console.warn('BiRefNet_lite WebGPU failed, falling back to ORMBG WASM:', webgpuErr);
         post({
           type: 'progress',
-          progress: 5,
-          statusText: 'ORMBG par shift ho rahe hain...',
+          progress: 4,
+          statusText: 'Tez model par switch ho raha hai…',
           modelName: 'ORMBG',
           stage: 'loading',
         });
@@ -472,7 +500,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   if (data.type === 'preload') {
     try {
-      await getEngine(data.bench);
+      await getEngine(data.bench, data.forceOrmbg);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       post({
@@ -499,7 +527,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   try {
     const wasReady = Boolean(cachedEngine);
-    let engine = await getEngine(data.bench);
+    let engine = await getEngine(data.bench, data.forceOrmbg);
     // If model finished preloading while queued, measure inference/matting cleanly
     if (!wasReady) {
       startTime = performance.now();
@@ -529,8 +557,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         console.warn('BiRefNet inference failed, retrying with ORMBG:', inferErr);
         post({
           type: 'progress',
-          progress: 20,
-          statusText: 'ORMBG par shift ho kar dobara try kar rahe hain...',
+          progress: 10,
+          statusText: 'Tez model par switch ho raha hai…',
           modelName: 'ORMBG',
           stage: 'loading',
         });

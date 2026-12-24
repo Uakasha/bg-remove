@@ -30,12 +30,19 @@ import {
   formatFileSize,
   isValidImageFile,
 } from '../utils/imageMath';
+import { isMobileOrSlowDevice } from '../utils/deviceDetection';
 import { BeforeAfterSlider } from './BeforeAfterSlider';
 import { ImageDropzone } from './ImageDropzone';
 import bgRemoveWorkerUrl from '../workers/bgRemoveWorker.ts?worker&url';
 
 type ProcessStatus = 'idle' | 'processing' | 'done' | 'error';
 type PreloadStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+const MAX_LOADING_PROGRESS = 90;
+const MODEL_LOAD_WATCHDOG_MS = 10_000;
+const NO_PROGRESS_WATCHDOG_MS = 6_000;
+const FALLBACK_STALL_WATCHDOG_MS = 15_000;
+const SWITCHING_STATUS_TEXT = 'Tez model par switch ho raha hai…';
 
 function getBenchOverrides() {
   if (typeof window === 'undefined') return {};
@@ -71,7 +78,7 @@ function getDefaultInferenceLongSide(
 
 const SW_RELOAD_RECOVERY_KEY = 'bg_sw_reload_recovery';
 
-async function clearStaleServiceWorkerCaches(): Promise<void> {
+async function clearStaleServiceWorkerCaches(includeModelCaches = false): Promise<void> {
   try {
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       const regs = await navigator.serviceWorker.getRegistrations();
@@ -79,10 +86,9 @@ async function clearStaleServiceWorkerCaches(): Promise<void> {
     }
     if (typeof window !== 'undefined' && 'caches' in window) {
       const keys = await caches.keys();
-      // Preserve 'transformers-cache' so cached ONNX model weights stay intact
       await Promise.all(
         keys
-          .filter((k) => !k.includes('transformers'))
+          .filter((k) => includeModelCaches || !k.includes('transformers'))
           .map((k) => caches.delete(k).catch(() => false))
       );
     }
@@ -110,6 +116,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
   const [preloadStatus, setPreloadStatus] = useState<PreloadStatus>('idle');
   const [preloadProgress, setPreloadProgress] = useState(0);
+  const [preloadStatusText, setPreloadStatusText] = useState<string | null>(null);
   const [preloadDetail, setPreloadDetail] = useState<string | null>(null);
 
   const [qualityMode, setQualityMode] = useState<QualityMode>('hd');
@@ -148,7 +155,11 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
   const workerRetryAttemptedRef = useRef<boolean>(false);
   const isRecoveringRef = useRef<boolean>(false);
-  const preloadWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const forceOrmbgRef = useRef<boolean>(isMobileOrSlowDevice());
+  const watchdogFallbackUsedRef = useRef<boolean>(false);
+  const loadTotalWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noProgressWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastObservedLoadProgressRef = useRef<number>(-1);
   const dispatchRef = useRef<
     (
       img: HTMLImageElement,
@@ -162,9 +173,13 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
   >(() => {});
 
   const clearPreloadWatchdog = useCallback(() => {
-    if (preloadWatchdogRef.current !== null) {
-      clearTimeout(preloadWatchdogRef.current);
-      preloadWatchdogRef.current = null;
+    if (loadTotalWatchdogRef.current !== null) {
+      clearTimeout(loadTotalWatchdogRef.current);
+      loadTotalWatchdogRef.current = null;
+    }
+    if (noProgressWatchdogRef.current !== null) {
+      clearTimeout(noProgressWatchdogRef.current);
+      noProgressWatchdogRef.current = null;
     }
   }, []);
 
@@ -198,6 +213,101 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     []
   );
 
+  const triggerWatchdogOrmbgFallback = useCallback(
+    async (reason: string) => {
+      if (isRecoveringRef.current || preloadStatusRef.current === 'ready') return;
+      isRecoveringRef.current = true;
+      clearPreloadWatchdog();
+
+      try {
+        workerRef.current?.terminate();
+        workerRef.current = null;
+        forceOrmbgRef.current = true;
+
+        if (!watchdogFallbackUsedRef.current) {
+          watchdogFallbackUsedRef.current = true;
+          lastObservedLoadProgressRef.current = -1;
+          setPreloadStatus('loading');
+          setPreloadProgress(0);
+          setPreloadStatusText(SWITCHING_STATUS_TEXT);
+          setPreloadDetail(null);
+
+          if (statusRef.current === 'processing') {
+            setProgress(0);
+            setStatusText(SWITCHING_STATUS_TEXT);
+          }
+
+          await clearStaleServiceWorkerCaches(true);
+
+          if (statusRef.current === 'processing' && sourceImgRef.current) {
+            isRecoveringRef.current = false;
+            dispatchRef.current(
+              sourceImgRef.current,
+              false,
+              true,
+              qualityModeRef.current
+            );
+            return;
+          }
+
+          isRecoveringRef.current = false;
+          startPreloadRef.current(false, true);
+          return;
+        }
+
+        // Fallback ORMBG itself stalled past safety window: surface retry UI
+        if (statusRef.current === 'processing') {
+          setStatus('error');
+          setErrorMsg(
+            'AI model load hone mein zyada waqt lag raha hai. Internet check karke "Dobara Koshish Karein" dabayein.'
+          );
+          setErrorDetail(reason);
+        } else {
+          setPreloadStatus('error');
+          setPreloadStatusText(null);
+          setPreloadDetail(reason);
+        }
+      } finally {
+        isRecoveringRef.current = false;
+      }
+    },
+    [clearPreloadWatchdog]
+  );
+
+  const scheduleNoProgressWatchdog = useCallback(() => {
+    if (noProgressWatchdogRef.current !== null) {
+      clearTimeout(noProgressWatchdogRef.current);
+      noProgressWatchdogRef.current = null;
+    }
+    if (preloadStatusRef.current === 'ready') return;
+
+    const timeoutMs = watchdogFallbackUsedRef.current
+      ? FALLBACK_STALL_WATCHDOG_MS
+      : NO_PROGRESS_WATCHDOG_MS;
+
+    noProgressWatchdogRef.current = setTimeout(() => {
+      if (preloadStatusRef.current !== 'ready') {
+        void triggerWatchdogOrmbgFallback(
+          `Model load had no progress for ${Math.round(timeoutMs / 1000)}s`
+        );
+      }
+    }, timeoutMs);
+  }, [triggerWatchdogOrmbgFallback]);
+
+  const armLoadWatchdogs = useCallback(() => {
+    clearPreloadWatchdog();
+    if (preloadStatusRef.current === 'ready') return;
+
+    scheduleNoProgressWatchdog();
+    if (!watchdogFallbackUsedRef.current) {
+      loadTotalWatchdogRef.current = setTimeout(() => {
+        if (preloadStatusRef.current !== 'ready') {
+          void triggerWatchdogOrmbgFallback('Model load exceeded 10s limit');
+        }
+      }, MODEL_LOAD_WATCHDOG_MS);
+    }
+  }, [clearPreloadWatchdog, scheduleNoProgressWatchdog, triggerWatchdogOrmbgFallback]);
+
   const recoverFromWorkerFailure = useCallback(
     async (reason: string) => {
       if (isRecoveringRef.current) return;
@@ -210,7 +320,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
         if (!workerRetryAttemptedRef.current) {
           workerRetryAttemptedRef.current = true;
-          await clearStaleServiceWorkerCaches();
+          await clearStaleServiceWorkerCaches(false);
 
           if (statusRef.current === 'processing' && sourceImgRef.current) {
             setStatusText('AI engine dobara connect ho raha hai...');
@@ -233,7 +343,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         }
 
         if (!alreadyReloaded) {
-          await clearStaleServiceWorkerCaches();
+          await clearStaleServiceWorkerCaches(false);
           try {
             sessionStorage.setItem(SW_RELOAD_RECOVERY_KEY, '1');
           } catch {
@@ -251,6 +361,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           setErrorDetail(reason);
         } else {
           setPreloadStatus('error');
+          setPreloadStatusText(null);
           setPreloadDetail(reason);
         }
       } finally {
@@ -264,18 +375,33 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     (worker: Worker) => {
       worker.onmessage = async (event: MessageEvent<BgRemoveWorkerResponse>) => {
         const msg = event.data;
-        clearPreloadWatchdog();
 
         if (msg.type === 'progress') {
           if (msg.stage === 'loading') {
+            const capped = Math.min(MAX_LOADING_PROGRESS, Math.max(0, msg.progress));
+            if (capped > lastObservedLoadProgressRef.current) {
+              lastObservedLoadProgressRef.current = capped;
+              scheduleNoProgressWatchdog();
+            }
             setPreloadStatus((prev) => (prev === 'ready' ? 'ready' : 'loading'));
-            setPreloadProgress((prev) => Math.max(prev, msg.progress));
-          }
-          if (statusRef.current === 'processing') {
-            setProgress((prev) => Math.max(prev, msg.progress));
-            setStatusText(msg.statusText);
+            setPreloadProgress((prev) => Math.max(prev, capped));
+            if (statusRef.current === 'processing') {
+              setProgress((prev) => Math.max(prev, capped));
+              setStatusText(
+                watchdogFallbackUsedRef.current && capped < 15
+                  ? SWITCHING_STATUS_TEXT
+                  : msg.statusText
+              );
+            }
+          } else {
+            clearPreloadWatchdog();
+            if (statusRef.current === 'processing') {
+              setProgress((prev) => Math.max(prev, msg.progress));
+              setStatusText(msg.statusText);
+            }
           }
         } else if (msg.type === 'ready') {
+          clearPreloadWatchdog();
           workerRetryAttemptedRef.current = false;
           try {
             sessionStorage.removeItem(SW_RELOAD_RECOVERY_KEY);
@@ -284,6 +410,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           }
           setPreloadStatus('ready');
           setPreloadProgress(100);
+          setPreloadStatusText(null);
           setPreloadDetail(null);
           setModelUsed(msg.modelName);
           setBackendUsed(msg.backend);
@@ -291,6 +418,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             (window as unknown as Record<string, unknown>).__BG_DIAG__ = msg.diagnostics;
           }
         } else if (msg.type === 'result') {
+          clearPreloadWatchdog();
           workerRetryAttemptedRef.current = false;
           try {
             sessionStorage.removeItem(SW_RELOAD_RECOVERY_KEY);
@@ -313,6 +441,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
 
           setPreloadStatus('ready');
           setPreloadProgress(100);
+          setPreloadStatusText(null);
           setModelUsed(msg.modelUsed);
           setBackendUsed(msg.backend);
           setProgress(100);
@@ -339,8 +468,10 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           setElapsedMs(Math.max(100, measuredMs));
           setStatus('done');
         } else if (msg.type === 'error') {
+          clearPreloadWatchdog();
           if (msg.isPreload && statusRef.current !== 'processing') {
             setPreloadStatus('error');
+            setPreloadStatusText(null);
             setPreloadDetail(msg.detail ?? null);
           } else {
             setStatus('error');
@@ -355,7 +486,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         void recoverFromWorkerFailure(evt.message || 'Worker script load error');
       };
     },
-    [clearPreloadWatchdog, recoverFromWorkerFailure, updateLivePreview]
+    [clearPreloadWatchdog, recoverFromWorkerFailure, scheduleNoProgressWatchdog, updateLivePreview]
   );
 
   const ensureWorker = useCallback(
@@ -379,11 +510,21 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         workerRef.current.terminate();
         workerRef.current = null;
         workerRetryAttemptedRef.current = false;
+        watchdogFallbackUsedRef.current = false;
       }
       if (preloadStatusRef.current === 'ready' && !forceResetWorker && !cacheBust) return;
 
+      const mustForceOrmbg = forceOrmbgRef.current || isMobileOrSlowDevice();
+      forceOrmbgRef.current = mustForceOrmbg;
+
+      lastObservedLoadProgressRef.current = -1;
       setPreloadStatus('loading');
-      setPreloadProgress((prev) => (forceResetWorker || cacheBust ? 2 : Math.max(2, prev)));
+      setPreloadProgress((prev) =>
+        forceResetWorker || cacheBust ? (watchdogFallbackUsedRef.current ? 0 : 2) : Math.max(2, Math.min(MAX_LOADING_PROGRESS, prev))
+      );
+      if (forceResetWorker) {
+        setPreloadStatusText(null);
+      }
       setPreloadDetail(null);
 
       // Ask browser for persistent storage so model cache isn't evicted on revisit
@@ -393,25 +534,21 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         // Ignore on unsupported browsers
       }
 
-      clearPreloadWatchdog();
-      preloadWatchdogRef.current = setTimeout(() => {
-        if (preloadStatusRef.current === 'loading') {
-          void recoverFromWorkerFailure('Worker preload did not respond in time');
-        }
-      }, 15000);
+      armLoadWatchdogs();
 
       try {
         const { dtype, numThreads, simd } = getBenchOverrides();
         const worker = ensureWorker(cacheBust);
         worker.postMessage({
           type: 'preload',
+          forceOrmbg: mustForceOrmbg,
           bench: { dtype, numThreads, simd },
         });
       } catch (err) {
         void recoverFromWorkerFailure(err instanceof Error ? err.message : String(err));
       }
     },
-    [clearPreloadWatchdog, ensureWorker, recoverFromWorkerFailure]
+    [armLoadWatchdogs, ensureWorker, recoverFromWorkerFailure]
   );
   startPreloadRef.current = startPreload;
 
@@ -484,18 +621,27 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
     ) => {
       try {
         const mode = modeOverride ?? qualityModeRef.current;
+        const mustForceOrmbg = forceOrmbgRef.current || isMobileOrSlowDevice();
+        forceOrmbgRef.current = mustForceOrmbg;
+
         const isReadyNow =
           preloadStatusRef.current === 'ready' && !resetWorker && !cacheBust;
         wasPreloadedOnSelectRef.current = isReadyNow;
 
         setStatus('processing');
-        setProgress(isReadyNow ? 25 : Math.max(5, preloadProgress));
+        setProgress(
+          isReadyNow
+            ? 25
+            : Math.min(MAX_LOADING_PROGRESS, Math.max(2, preloadProgress))
+        );
         setStatusText(
           isReadyNow
             ? mode === 'hd'
               ? 'HD Quality mein background remove ho raha hai...'
               : 'AI background remove kar raha hai...'
-            : 'AI model tayyar ho raha hai, photo khud process hogi...'
+            : watchdogFallbackUsedRef.current
+              ? SWITCHING_STATUS_TEXT
+              : 'AI model tayyar ho raha hai, photo khud process hogi...'
         );
         setErrorMsg(null);
         setErrorDetail(null);
@@ -504,14 +650,21 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
           workerRef.current.terminate();
           workerRef.current = null;
           setPreloadStatus('loading');
-          setPreloadProgress(2);
+          setPreloadProgress(watchdogFallbackUsedRef.current ? 0 : 2);
         }
         if (resetWorker) {
           workerRetryAttemptedRef.current = false;
+          watchdogFallbackUsedRef.current = false;
+          setPreloadStatusText(null);
+        }
+
+        if (!isReadyNow) {
+          armLoadWatchdogs();
         }
 
         const tExtract0 = performance.now();
-        const maxLongSide = getDefaultInferenceLongSide(backendUsedRef.current, mode);
+        const effectiveBackend = mustForceOrmbg ? 'wasm' : backendUsedRef.current;
+        const maxLongSide = getDefaultInferenceLongSide(effectiveBackend, mode);
         const smallImgData = extractImageData(img, maxLongSide);
         const isSameAsFull =
           smallImgData.width === img.naturalWidth &&
@@ -547,6 +700,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
             fullWidth: fullImgData.width,
             fullHeight: fullImgData.height,
             qualityMode: mode,
+            forceOrmbg: mustForceOrmbg,
             bench: { dtype, numThreads, simd },
           },
           transferList
@@ -561,7 +715,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         setErrorDetail(err instanceof Error ? err.message : String(err));
       }
     },
-    [ensureWorker, preloadProgress, recoverFromWorkerFailure]
+    [armLoadWatchdogs, ensureWorker, preloadProgress, recoverFromWorkerFailure]
   );
   dispatchRef.current = dispatchRemovalToWorker;
 
@@ -702,10 +856,13 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
       return (
         <div
           data-testid="ai-status-pill"
+          data-model={modelUsed || undefined}
           className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-50 border border-emerald-200/90 text-emerald-800 text-xs sm:text-sm font-semibold"
         >
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
-          <span>AI Tayyar Hai ✓ Ab Photo Chunein</span>
+          <span>
+            AI Tayyar Hai ✓{modelUsed ? ` (${modelUsed})` : ''} Ab Photo Chunein
+          </span>
         </div>
       );
     }
@@ -731,7 +888,13 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
         className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-blue-50 border border-blue-200/90 text-blue-800 text-xs sm:text-sm font-semibold tabular-nums"
       >
         <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" aria-hidden="true" />
-        <span>AI Model Load Ho Raha Hai… {preloadProgress}%</span>
+        <span>
+          {preloadStatusText
+            ? preloadProgress > 2
+              ? `${preloadStatusText} ${preloadProgress}%`
+              : preloadStatusText
+            : `AI Model Load Ho Raha Hai… ${preloadProgress}%`}
+        </span>
       </div>
     );
   };
@@ -802,7 +965,7 @@ export function BgRemoveTool({ isActive = true }: { isActive?: boolean }) {
                 >
                   <div
                     className="h-full rounded-full bg-blue-600 transition-[width] duration-200 ease-out"
-                    style={{ width: `${Math.max(4, progress)}%` }}
+                    style={{ width: `${progress}%` }}
                   />
                 </div>
               </div>
