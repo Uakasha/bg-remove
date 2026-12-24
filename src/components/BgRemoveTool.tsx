@@ -69,8 +69,12 @@ function getDefaultInferenceLongSide(
 ): number {
   const { size } = getBenchOverrides();
   if (size && Number.isFinite(size) && size >= 256) return size;
+  const isMobile = isMobileOrSlowDevice();
+  if (isMobile || backend === 'wasm') {
+    return qualityMode === 'hd' ? 512 : 512;
+  }
   if (qualityMode === 'hd') {
-    return backend === 'webgpu' ? 1024 : 768;
+    return backend === 'webgpu' ? 1024 : 512;
   }
   return backend === 'webgpu' ? 640 : 512;
 }

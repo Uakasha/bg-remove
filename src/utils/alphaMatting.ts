@@ -376,75 +376,112 @@ export function applyAlphaMattingAndDecontaminate(
   const count = width * height;
   const out = new Uint8ClampedArray(sourceRgba);
 
-  // Step 1: threshold + contrast ramp
-  let alpha = new Uint8ClampedArray(count);
-  const span = Math.max(1, highThreshold - lowThreshold);
-  for (let i = 0; i < count; i++) {
-    const a = rawAlpha[i];
-    if (a <= lowThreshold) {
-      alpha[i] = 0;
-    } else if (a >= highThreshold) {
-      alpha[i] = 255;
-    } else {
-      alpha[i] = Math.round(((a - lowThreshold) / span) * 255);
+  // Step 1: smoothstep contrast curve or legacy thresholding if explicitly requested
+  const alpha = new Uint8ClampedArray(count);
+  if (options.lowThreshold !== undefined || options.highThreshold !== undefined) {
+    const lThresh = options.lowThreshold ?? 20;
+    const hThresh = options.highThreshold ?? 248;
+    const span = Math.max(1, hThresh - lThresh);
+    for (let i = 0; i < count; i++) {
+      const a = rawAlpha[i];
+      if (a <= lThresh) {
+        alpha[i] = 0;
+      } else if (a >= hThresh) {
+        alpha[i] = 255;
+      } else {
+        alpha[i] = Math.round(((a - lThresh) / span) * 255);
+      }
+    }
+  } else {
+    for (let i = 0; i < count; i++) {
+      const aNorm = rawAlpha[i] / 255;
+      if (aNorm <= 0.06) {
+        alpha[i] = 0;
+      } else if (aNorm >= 0.94) {
+        alpha[i] = 255;
+      } else {
+        const x = (aNorm - 0.06) / (0.94 - 0.06);
+        const smooth = x * x * (3 - 2 * x);
+        alpha[i] = (smooth * 255 + 0.5) | 0;
+      }
     }
   }
 
-  // Step 2: slight safe ~1px rim erosion (skips isolated 1px hair strands)
-  for (let pass = 0; pass < erodePasses; pass++) {
-    const next = new Uint8ClampedArray(alpha);
-    for (let y = 1; y < height - 1; y++) {
-      const row = y * width;
-      for (let x = 1; x < width - 1; x++) {
-        const i = row + x;
-        const c = alpha[i];
-        if (c === 0 || c >= 252) continue;
+  // Step 1.5: Border-connected background flood-fill (removes leftover background patches/islands connected to image borders)
+  let runFloodFill = options.lowThreshold === undefined && options.highThreshold === undefined;
 
-        const l = alpha[i - 1];
-        const r = alpha[i + 1];
-        const t = alpha[i - width];
-        const b = alpha[i + width];
+  if (runFloodFill) {
+    const visited = new Uint8Array(count);
+    const queue = new Int32Array(count);
+    let qHead = 0;
+    let qTail = 0;
 
-        // Preserve isolated 1px thin hair strands
-        if ((l <= 24 && r <= 24) || (t <= 24 && b <= 24)) continue;
+    // Push all border pixels with low alpha (< 210) into queue
+    for (let x = 0; x < width; x++) {
+      const topIdx = x;
+      const botIdx = (height - 1) * width + x;
+      if (alpha[topIdx] < 210 && visited[topIdx] === 0) {
+        visited[topIdx] = 1;
+        queue[qTail++] = topIdx;
+      }
+      if (alpha[botIdx] < 210 && visited[botIdx] === 0) {
+        visited[botIdx] = 1;
+        queue[qTail++] = botIdx;
+      }
+    }
+    for (let y = 0; y < height; y++) {
+      const leftIdx = y * width;
+      const rightIdx = y * width + (width - 1);
+      if (alpha[leftIdx] < 210 && visited[leftIdx] === 0) {
+        visited[leftIdx] = 1;
+        queue[qTail++] = leftIdx;
+      }
+      if (alpha[rightIdx] < 210 && visited[rightIdx] === 0) {
+        visited[rightIdx] = 1;
+        queue[qTail++] = rightIdx;
+      }
+    }
 
-        let min4 = l < r ? l : r;
-        if (t < min4) min4 = t;
-        if (b < min4) min4 = b;
-        if (min4 < c) {
-          next[i] = (c * 0.25 + min4 * 0.75 + 0.5) | 0;
+    while (qHead < qTail) {
+      const curr = queue[qHead++];
+      alpha[curr] = 0;
+
+      const cx = curr % width;
+      const cy = (curr / width) | 0;
+
+      // 4-connected neighbors
+      if (cx > 0) {
+        const n = curr - 1;
+        if (visited[n] === 0 && alpha[n] < 210) {
+          visited[n] = 1;
+          queue[qTail++] = n;
+        }
+      }
+      if (cx + 1 < width) {
+        const n = curr + 1;
+        if (visited[n] === 0 && alpha[n] < 210) {
+          visited[n] = 1;
+          queue[qTail++] = n;
+        }
+      }
+      if (cy > 0) {
+        const n = curr - width;
+        if (visited[n] === 0 && alpha[n] < 210) {
+          visited[n] = 1;
+          queue[qTail++] = n;
+        }
+      }
+      if (cy + 1 < height) {
+        const n = curr + width;
+        if (visited[n] === 0 && alpha[n] < 210) {
+          visited[n] = 1;
+          queue[qTail++] = n;
         }
       }
     }
-    alpha = next;
   }
 
-  // Step 3: gentle edge-only feather (0.5-1px) + final < 0.08 threshold
-  for (let pass = 0; pass < featherPasses; pass++) {
-    const next = new Uint8ClampedArray(alpha);
-    for (let y = 1; y < height - 1; y++) {
-      const row = y * width;
-      for (let x = 1; x < width - 1; x++) {
-        const i = row + x;
-        const c = alpha[i];
-        const l = alpha[i - 1];
-        const r = alpha[i + 1];
-        const t = alpha[i - width];
-        const b = alpha[i + width];
 
-        if (c === l && c === r && c === t && c === b) continue;
-
-        const tl = alpha[i - width - 1];
-        const tr = alpha[i - width + 1];
-        const bl = alpha[i + width - 1];
-        const br = alpha[i + width + 1];
-
-        const blurred = (c * 4 + (l + r + t + b) * 2 + (tl + tr + bl + br)) >> 4;
-        next[i] = blurred < 20 ? 0 : blurred >= 250 ? 255 : blurred;
-      }
-    }
-    alpha = next;
-  }
 
   if (featherPasses === 0 && lowThreshold > 0) {
     for (let i = 0; i < count; i++) {

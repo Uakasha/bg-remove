@@ -225,8 +225,16 @@ function configureWorkerEnv(bench?: BenchOptions) {
     typeof self.navigator !== 'undefined'
       ? self.navigator.hardwareConcurrency || 4
       : 4;
-  onnxEnv.wasm.numThreads = bench?.numThreads ?? Math.min(cores, 8);
+  onnxEnv.wasm.numThreads =
+    bench?.numThreads ??
+    (self.crossOriginIsolated ? Math.min(cores, 4) : 1);
   onnxEnv.wasm.proxy = false;
+
+  const ortSessionOpts = (onnxEnv as unknown as { sessionOptions?: Record<string, unknown> }).sessionOptions;
+  if (ortSessionOpts) {
+    ortSessionOpts.graphOptimizationLevel = 'all';
+    ortSessionOpts.executionMode = 'parallel';
+  }
 }
 
 function readDiagnostics(dtype: string) {
