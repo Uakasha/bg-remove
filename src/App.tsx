@@ -1,4 +1,3 @@
-import { AdsterraSlot, ResponsiveAdsterraSlot } from './components/AdsterraSlot';
 import { Link } from './components/Link';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ToastProvider } from './components/ToastStack';
@@ -66,63 +65,12 @@ export default function App() {
           </div>
         </header>
 
-        {/* Slot 1: 728x90 desktop / 320x50 mobile below header */}
-        <ResponsiveAdsterraSlot
-          routeKey={route}
-          slotId="top"
-          desktopUnit="banner-728x90"
-          mobileUnit="banner-320x50"
-          className="pt-2 pb-1"
-        />
-
         <main id="top" className="flex-1">
           {route === '/' && <HomePage />}
           {route === '/background-remove' && <BgRemovePage />}
           {route === '/4k-photo-converter' && <Upscale4KPage />}
           {route === '/tareeqa' && <TareeqaPage />}
         </main>
-
-        {/* Slot 2: 300x250 after hero/main content */}
-        <AdsterraSlot
-          key={`${route}-after-300x250`}
-          unit="banner-300x250"
-          slotId="after-hero-300x250"
-          className="py-2.5"
-        />
-
-        {/* Slot 3: 468x60 desktop / 320x50 mobile mid-page */}
-        <ResponsiveAdsterraSlot
-          routeKey={route}
-          slotId="mid-banner"
-          desktopUnit="banner-468x60"
-          mobileUnit="banner-320x50"
-          className="py-2"
-        />
-
-        {/* Slot 4: Native unit */}
-        <AdsterraSlot
-          key={`${route}-mid-native`}
-          unit="native"
-          slotId="mid-native"
-          className="py-2.5"
-        />
-
-        {/* Slot 5: Second 300x250 */}
-        <AdsterraSlot
-          key={`${route}-lower-300x250`}
-          unit="banner-300x250"
-          slotId="lower-300x250"
-          className="py-2.5"
-        />
-
-        {/* Slot 6: 468x60 desktop / 320x50 mobile above footer */}
-        <ResponsiveAdsterraSlot
-          routeKey={route}
-          slotId="footer-banner"
-          desktopUnit="banner-468x60"
-          mobileUnit="banner-320x50"
-          className="pt-2 pb-4"
-        />
 
         <footer className="border-t border-slate-200/80 bg-white py-3.5 sm:py-5 px-4 sm:px-6">
           <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
