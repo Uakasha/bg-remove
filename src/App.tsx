@@ -1,4 +1,4 @@
-import { AdsterraSlot, ResponsiveTopAdSlot } from './components/AdsterraSlot';
+import { AdsterraSlot, ResponsiveAdsterraSlot } from './components/AdsterraSlot';
 import { Link } from './components/Link';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ToastProvider } from './components/ToastStack';
@@ -66,8 +66,14 @@ export default function App() {
           </div>
         </header>
 
-        {/* Adsterra Top Banner: 728x90 desktop / 320x50 mobile (auto-collapses if unfilled) */}
-        <ResponsiveTopAdSlot />
+        {/* Slot 1: 728x90 desktop / 320x50 mobile below header */}
+        <ResponsiveAdsterraSlot
+          routeKey={route}
+          slotId="top"
+          desktopUnit="banner-728x90"
+          mobileUnit="banner-320x50"
+          className="pt-2 pb-1"
+        />
 
         <main id="top" className="flex-1">
           {route === '/' && <HomePage />}
@@ -76,27 +82,45 @@ export default function App() {
           {route === '/tareeqa' && <TareeqaPage />}
         </main>
 
-        {/* Adsterra Banner 300x250 after content/tool (away from upload/download buttons) */}
+        {/* Slot 2: 300x250 after hero/main content */}
         <AdsterraSlot
           key={`${route}-after-300x250`}
           unit="banner-300x250"
-          slotId="after-content-300x250"
-          className="py-3"
+          slotId="after-hero-300x250"
+          className="py-2.5"
         />
 
-        {/* Adsterra Native unit mid-page */}
+        {/* Slot 3: 468x60 desktop / 320x50 mobile mid-page */}
+        <ResponsiveAdsterraSlot
+          routeKey={route}
+          slotId="mid-banner"
+          desktopUnit="banner-468x60"
+          mobileUnit="banner-320x50"
+          className="py-2"
+        />
+
+        {/* Slot 4: Native unit */}
         <AdsterraSlot
           key={`${route}-mid-native`}
           unit="native"
           slotId="mid-native"
-          className="py-3"
+          className="py-2.5"
         />
 
-        {/* Adsterra Banner 300x250 above footer */}
+        {/* Slot 5: Second 300x250 */}
         <AdsterraSlot
-          key={`${route}-footer-300x250`}
+          key={`${route}-lower-300x250`}
           unit="banner-300x250"
-          slotId="above-footer-300x250"
+          slotId="lower-300x250"
+          className="py-2.5"
+        />
+
+        {/* Slot 6: 468x60 desktop / 320x50 mobile above footer */}
+        <ResponsiveAdsterraSlot
+          routeKey={route}
+          slotId="footer-banner"
+          desktopUnit="banner-468x60"
+          mobileUnit="banner-320x50"
           className="pt-2 pb-4"
         />
 
