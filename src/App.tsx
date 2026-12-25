@@ -72,6 +72,21 @@ export default function App() {
           {route === '/tareeqa' && <TareeqaPage />}
         </main>
 
+        <aside
+          aria-label="Advertisement"
+          className="px-4 sm:px-6 pt-6 pb-8 bg-white"
+        >
+          <div className="mx-auto w-full max-w-[300px] flex flex-col items-center">
+            <span className="mb-1.5 text-[10px] font-medium uppercase tracking-widest text-slate-400 select-none">
+              Advertisement
+            </span>
+            <div
+              data-testid="ad-slot-banner"
+              className="w-full max-w-[300px] min-h-[250px] overflow-hidden rounded-xl border border-slate-100 bg-slate-50/60 flex items-center justify-center"
+            />
+          </div>
+        </aside>
+
         <footer className="border-t border-slate-200/80 bg-white py-3.5 sm:py-5 px-4 sm:px-6">
           <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
             <nav
