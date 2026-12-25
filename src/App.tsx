@@ -1,3 +1,4 @@
+import { AdsterraSlot, ResponsiveTopAdSlot } from './components/AdsterraSlot';
 import { Link } from './components/Link';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ToastProvider } from './components/ToastStack';
@@ -65,12 +66,39 @@ export default function App() {
           </div>
         </header>
 
+        {/* Adsterra Top Banner: 728x90 desktop / 320x50 mobile (auto-collapses if unfilled) */}
+        <ResponsiveTopAdSlot />
+
         <main id="top" className="flex-1">
           {route === '/' && <HomePage />}
           {route === '/background-remove' && <BgRemovePage />}
           {route === '/4k-photo-converter' && <Upscale4KPage />}
           {route === '/tareeqa' && <TareeqaPage />}
         </main>
+
+        {/* Adsterra Banner 300x250 after content/tool (away from upload/download buttons) */}
+        <AdsterraSlot
+          key={`${route}-after-300x250`}
+          unit="banner-300x250"
+          slotId="after-content-300x250"
+          className="py-3"
+        />
+
+        {/* Adsterra Native unit mid-page */}
+        <AdsterraSlot
+          key={`${route}-mid-native`}
+          unit="native"
+          slotId="mid-native"
+          className="py-3"
+        />
+
+        {/* Adsterra Banner 300x250 above footer */}
+        <AdsterraSlot
+          key={`${route}-footer-300x250`}
+          unit="banner-300x250"
+          slotId="above-footer-300x250"
+          className="pt-2 pb-4"
+        />
 
         <footer className="border-t border-slate-200/80 bg-white py-3.5 sm:py-5 px-4 sm:px-6">
           <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
